@@ -72,6 +72,14 @@ CREATE TABLE IF NOT EXISTS goals(
   data TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
   finished_at REAL);
 CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status);
+CREATE TABLE IF NOT EXISTS jobs(
+  job_id TEXT PRIMARY KEY, idempotency_key TEXT, task_id TEXT, step_id TEXT,
+  target_type TEXT NOT NULL, target_id TEXT NOT NULL, capability TEXT NOT NULL,
+  job TEXT NOT NULL, job_hash TEXT NOT NULL, signature TEXT NOT NULL,
+  status TEXT NOT NULL, result TEXT,
+  issued_at REAL NOT NULL, expires_at REAL NOT NULL, finished_at REAL);
+CREATE INDEX IF NOT EXISTS idx_jobs_idem ON jobs(idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 """
 
 GENESIS = "0" * 64
@@ -382,6 +390,51 @@ class Database:
     def finish_attempt(self, attempt_id: str, status: str, result: dict[str, Any] | None = None) -> None:
         self._exec("UPDATE attempts SET status=?, result=?, finished_at=? WHERE id=?",
                    (status, json.dumps(result) if result is not None else None, time.time(), attempt_id))
+
+    # -------------------------------------------------------------------- jobs
+    def record_job(self, job: dict[str, Any], signature: str, idempotency_key: str | None,
+                   task_id: str | None, step_id: str | None) -> None:
+        """Write-ahead record of a signed job, stored before it is sent.
+
+        The stored payload is redacted; ``job_hash`` binds the record to the exact
+        signed bytes without keeping secrets from the arguments on disk.
+        """
+        self._exec(
+            "INSERT INTO jobs(job_id,idempotency_key,task_id,step_id,target_type,target_id,"
+            "capability,job,job_hash,signature,status,issued_at,expires_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,'dispatched',?,?)",
+            (job["job_id"], idempotency_key, task_id, step_id, job["target_type"], job["target_id"],
+             job["capability"], json.dumps(redact_value(job), sort_keys=True, default=str),
+             sha256_hex(canonical(job)), signature, job["issued_at"], job["expires_at"]))
+
+    def finish_job(self, job_id: str, status: str, result: dict[str, Any] | None = None) -> bool:
+        """Record a job outcome once. Returns False if it was already finished."""
+        return self._exec(
+            "UPDATE jobs SET status=?, result=?, finished_at=? WHERE job_id=? AND status='dispatched'",
+            (status, json.dumps(redact_value(result), default=str) if result is not None else None,
+             time.time(), job_id)) > 0
+
+    @staticmethod
+    def _job(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        row["job"] = json.loads(row["job"])
+        row["result"] = json.loads(row["result"]) if row["result"] else None
+        return row
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        return self._job(self._one("SELECT * FROM jobs WHERE job_id=?", (job_id,)))
+
+    def get_job_for_attempt(self, idempotency_key: str) -> dict[str, Any] | None:
+        return self._job(self._one(
+            "SELECT * FROM jobs WHERE idempotency_key=? ORDER BY issued_at DESC LIMIT 1",
+            (idempotency_key,)))
+
+    def list_jobs(self, status: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        rows = (self._all("SELECT * FROM jobs WHERE status=? ORDER BY issued_at DESC LIMIT ?",
+                          (status, limit)) if status else
+                self._all("SELECT * FROM jobs ORDER BY issued_at DESC LIMIT ?", (limit,)))
+        return [self._job(r) for r in rows]  # type: ignore[misc]
 
     # ---------------------------------------------------------- consent grants
     def create_consent_grant(self, subject_type: str, subject_id: str, capability: str,

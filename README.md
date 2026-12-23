@@ -82,7 +82,10 @@ readable key behind. `.gitignore` excludes keys, certificates, tokens and SQLite
 ## Known limitations
 
 - Transport is TLS over the existing network. A WireGuard overlay (doc 02) is not built yet.
-- Approval waits survive a control-plane restart. A side-effecting step that was running during a restart is
-  marked `unknown` and not retried; read-only steps are retried.
+- Crash recovery: every signed job is stored before it is sent. After a control-plane restart, approval waits
+  resume with their original deadline. A side-effecting device job that was in flight is settled by asking the
+  device for a signed, nonce-bound outcome: its result is adopted if it ran, it is re-sent once if the device
+  proves it never received it, and otherwise it is marked `unknown` and not retried. Eera agent jobs cannot be
+  queried this way yet and are marked `unknown`.
 - Tasks run steps sequentially, and step results are not fed back to the model.
 - The planner has not been benchmarked.

@@ -60,13 +60,15 @@ class PlannerLike(Protocol):
 class Orchestrator:
     def __init__(self, db: Database, hub: Hub, policy: PolicyEngine, planner: PlannerLike,
                  approval_timeout_s: float = 300.0, max_attempts: int = 3,
-                 max_target_concurrency: int = 1, world: Any = None):
+                 max_target_concurrency: int = 1, world: Any = None,
+                 reconcile_timeout_s: float = 90.0):
         self.db = db
         self.hub = hub
         self.policy = policy
         self.planner = planner
         self.world = world
         self.approval_timeout_s = approval_timeout_s
+        self.reconcile_timeout_s = reconcile_timeout_s
         self.max_attempts = max(1, max_attempts)
         self.max_target_concurrency = max(1, max_target_concurrency)
         self._waiters: dict[str, asyncio.Future] = {}
@@ -152,7 +154,7 @@ class Orchestrator:
             handle.cancel()
         else:
             for step in task.get("steps", []):
-                if step["status"] in ("pending", "running", "awaiting_approval"):
+                if step["status"] in ("pending", "running", "awaiting_approval", "reconciling"):
                     step["status"] = "cancelled"
                     step["error"] = "cancelled by operator"
             task["status"] = "cancelled"
@@ -204,7 +206,7 @@ class Orchestrator:
             if not (current.get("cancel_requested") or task["id"] in self._cancel_requested):
                 raise
             for step in current.get("steps", []):
-                if step["status"] in ("pending", "running", "awaiting_approval"):
+                if step["status"] in ("pending", "running", "awaiting_approval", "reconciling"):
                     step["status"] = "cancelled"
                     step["error"] = "cancelled by operator"
             current["status"] = "cancelled"
@@ -239,18 +241,8 @@ class Orchestrator:
                               {"task_id": task["id"], "status": "failed", "recovered": True})
                 continue
             for step in task.get("steps", []):
-                if step["status"] == "running":
-                    for attempt in self.db.list_attempts(task["id"], step["id"]):
-                        if attempt["status"] == "running":
-                            self.db.finish_attempt(attempt["id"], "interrupted",
-                                                   {"error": "control plane restarted"})
-                    if step["capability"] in IDEMPOTENT_CAPABILITIES:
-                        step["status"] = "pending"
-                        step["error"] = "retried after control-plane restart"
-                    else:
-                        step["status"] = "unknown"
-                        step["error"] = ("control plane restarted during execution; "
-                                         "outcome is unknown and the action was not retried")
+                if step["status"] in ("running", "reconciling"):
+                    self._recover_running_step(task, step)
                 elif step["status"] == "awaiting_approval":
                     approval = self.db.get_approval(step.get("approval_id", ""))
                     if approval is None or approval["status"] == "expired":
@@ -264,6 +256,87 @@ class Orchestrator:
             self._spawn(self._guard(task, self._execute(task)), task["id"])
             recovered.append(task["id"])
         return recovered
+
+    def _recover_running_step(self, task: dict[str, Any], step: dict[str, Any]) -> None:
+        """Decide, from durable records only, how to resume a step that was executing.
+
+        * no attempt or no write-ahead job record: the job never left this process, so the
+          step is re-run (it keeps its approval; policy is re-evaluated);
+        * an attempt that already finished: adopt its stored result;
+        * a dispatched read-only job: retry with a new job;
+        * a dispatched side-effecting job: mark it ``reconciling`` so the device is asked
+          for its signed outcome before anything runs again.
+        """
+        attempts = self.db.list_attempts(task["id"], step["id"])
+        latest = max(attempts, key=lambda a: a["attempt_no"]) if attempts else None
+        for attempt in attempts:
+            if attempt["status"] == "running" and attempt is not latest:
+                self.db.finish_attempt(attempt["id"], "interrupted", {"error": "control plane restarted"})
+        step.pop("reconcile_job_id", None)
+        step.pop("reconcile_attempt_id", None)
+        if latest is None or latest["status"] not in ("running", "succeeded", "failed"):
+            step.update(status="pending", error=None)
+            return
+        if latest["status"] in ("succeeded", "failed"):
+            result = latest["result"] or {}
+            if latest["status"] == "succeeded":
+                step.update(status="succeeded", result=result.get("output"), error=None,
+                            attempts=latest["attempt_no"])
+            else:
+                step.update(status="failed", error=str(result.get("error")),
+                            attempts=latest["attempt_no"])
+            return
+        job = self.db.get_job_for_attempt(latest["idempotency_key"])
+        if job is None:
+            self.db.finish_attempt(latest["id"], "interrupted",
+                                   {"error": "control plane restarted before the job was sent"})
+            step.update(status="pending", error=None)
+            return
+        if step["capability"] in IDEMPOTENT_CAPABILITIES:
+            self.db.finish_attempt(latest["id"], "interrupted", {"error": "control plane restarted"})
+            self.db.finish_job(job["job_id"], "abandoned")
+            step.update(status="pending", error="retried after control-plane restart")
+            return
+        step.update(status="reconciling", reconcile_job_id=job["job_id"],
+                    reconcile_attempt_id=latest["id"],
+                    error="control plane restarted; asking the device what happened")
+
+    async def _reconcile_step(self, task: dict[str, Any], step: dict[str, Any]) -> bool:
+        """Settle a recovered side-effecting step. Returns True if it is safe to run it now."""
+        job_id = step.pop("reconcile_job_id", None)
+        attempt_id = step.pop("reconcile_attempt_id", None)
+        reconcile = getattr(self.hub, "reconcile_job", None)
+        outcome: dict[str, Any] = {"state": "unsupported"}
+        if job_id and reconcile is not None:
+            outcome = await reconcile(job_id, timeout=self.reconcile_timeout_s)
+        state = outcome["state"]
+        self.db.audit("orchestrator", "step.reconciled",
+                      {"task_id": task["id"], "step": step["id"], "job_id": job_id, "state": state})
+        attempt = self.db.get_attempt(attempt_id) if attempt_id else None
+        attempt_no = attempt["attempt_no"] if attempt else None
+        if state == "done":
+            result = outcome["result"]
+            if attempt_id:
+                self.db.finish_attempt(attempt_id, "succeeded" if result.get("ok") else "failed", result)
+            if result.get("ok"):
+                task["usage"]["result_bytes"] += len(json.dumps(result.get("output"), default=str).encode())
+                step.update(status="succeeded", result=result.get("output"), error=None,
+                            attempts=attempt_no)
+            else:
+                step.update(status="failed", error=str(result.get("error")), attempts=attempt_no)
+            return False
+        if state == "not_received":
+            if attempt_id:
+                self.db.finish_attempt(attempt_id, "interrupted",
+                                       {"error": "the device never received the job"})
+            step.update(status="pending", error=None)
+            return True
+        if attempt_id:
+            self.db.finish_attempt(attempt_id, "unknown", {"error": state})
+        step.update(status="unknown", attempts=attempt_no,
+                    error=("control plane restarted during execution and the device could not "
+                           f"confirm the outcome ({state}); the action was not retried"))
+        return False
 
     def _new_task(self, kind: str, intent: str,
                   budget: dict[str, Any] | None = None,
@@ -588,7 +661,7 @@ class Orchestrator:
             if current and (current.get("cancel_requested") or task["id"] in self._cancel_requested):
                 task["cancel_requested"] = True
                 for remaining in task["steps"]:
-                    if remaining["status"] in ("pending", "awaiting_approval"):
+                    if remaining["status"] in ("pending", "awaiting_approval", "reconciling"):
                         remaining["status"] = "cancelled"
                         remaining["error"] = "cancelled by operator"
                 task["status"] = "cancelled"
@@ -600,6 +673,11 @@ class Orchestrator:
                 return
             if step["status"] in TERMINAL_STEP_STATES:
                 continue
+            if step["status"] == "reconciling":
+                run_now = await self._reconcile_step(task, step)
+                self.db.save_task(task)
+                if not run_now:
+                    continue
             if any(by_id[d]["status"] != "succeeded" for d in step["depends_on"]):
                 step["status"] = "skipped"
                 step["error"] = "a dependency did not succeed"
@@ -653,10 +731,11 @@ class Orchestrator:
             host_device_id = dev["id"]
         source_taint = task.get("source_taint", "owner")
         step["source_taint"] = source_taint
+        # A step resumed after a restart already used its grant once; do not spend it again.
         decision, grant_id = self._authorize(
             target_type=target_type, target_id=target_id, capability=step["capability"],
             args=step["args"], risk=step["risk"], target_name=policy_name,
-            tags=tags, consume_grant=True, source_taint=source_taint)
+            tags=tags, consume_grant=not step.get("grant_id"), source_taint=source_taint)
         step["policy"] = {"effect": decision.effect, "rule": decision.rule, "reason": decision.reason}
         step["grant_id"] = grant_id
         self.db.audit("policy", "decision", {"task_id": task["id"], "step": step["id"],
@@ -792,7 +871,11 @@ class Orchestrator:
         step.update(status="awaiting_approval", approval_id=aid)
         task["status"] = "awaiting_approval"
         self.db.save_task(task)
-        deadline = asyncio.get_running_loop().time() + self.approval_timeout_s
+        # The deadline is anchored to when the approval was requested, so a restart
+        # cannot silently extend how long a pending approval stays valid.
+        requested = (self.db.get_approval(aid) or {}).get("created_at") or time.time()
+        deadline = asyncio.get_running_loop().time() + max(
+            0.0, requested + self.approval_timeout_s - time.time())
         try:
             while True:
                 current = self.db.get_task(task["id"])

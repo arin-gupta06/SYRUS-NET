@@ -168,6 +168,14 @@ async def test_recovery_retries_read_only_and_marks_unknown_for_side_effects(dat
     write_task = _manual_task(db, "exec.run", "running", "running", risk="high",
                               task_id="tsk_write", device_id=device["id"])
     db.save_task(write_task)
+    # The side-effecting job really was sent (write-ahead record exists) before the crash.
+    w_attempt = db.create_attempt("tsk_write", "s1", 1, "device", device["id"],
+                                  "tsk_write:s1:1", {"capability": "exec.run", "args": {}})
+    db.start_attempt(w_attempt["id"])
+    now = time.time()
+    db.record_job({"job_id": "job_w", "target_type": "device", "target_id": device["id"],
+                   "capability": "exec.run", "args": {}, "issued_at": now, "expires_at": now + 60},
+                  "sig", "tsk_write:s1:1", "tsk_write", "s1")
 
     recovered = await orch.recover()
     assert set(recovered) == {"tsk_read", "tsk_write"}

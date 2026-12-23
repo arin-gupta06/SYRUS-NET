@@ -25,6 +25,7 @@ log = logging.getLogger("syrus.agent")
 
 HELLO_PURPOSE = "syrus-agent-hello"
 ENROLL_PURPOSE = "syrus-enroll"
+JOB_STATUS_PURPOSE = "syrus-job-status"
 HEARTBEAT_S = 10
 DEFAULT_COMMANDS = {"hostname": ["hostname"], "whoami": ["whoami"]}
 AGENT_KEY_FILE = "agent_ed25519.pem"
@@ -95,6 +96,8 @@ class Agent:
         max_jobs = int(self.cfg.get("max_concurrent_jobs", 1))
         self._job_slots = asyncio.Semaphore(max(1, min(max_jobs, 8)))
         self._workers: set[asyncio.Task] = set()
+        self._running: set[str] = set()
+        self._session_ready = False
         self._stop = asyncio.Event()
 
     def stop(self) -> None:
@@ -107,15 +110,17 @@ class Agent:
         url = websocket_url(server)
         delay = 1.0
         while not self._stop.is_set():
+            self._session_ready = False
             try:
                 async with websockets.connect(url, ssl=ssl_ctx if url.startswith("wss") else None,
                                               max_size=2**24) as ws:
                     await self._session(ws)
-                    delay = 1.0
             except InsecureEndpoint:
                 raise
             except Exception as exc:
                 log.warning("connection lost: %s", exc)
+            if self._session_ready:
+                delay = 1.0  # an authenticated session existed; reconnect promptly
             if self._stop.is_set():
                 break
             log.info("reconnecting in %.0fs", delay)
@@ -135,6 +140,7 @@ class Agent:
         ready = json.loads(await asyncio.wait_for(ws.recv(), 10))
         if ready.get("type") != "ready":
             raise ConnectionError(f"control plane refused session: {ready.get('error', ready)}")
+        self._session_ready = True
         log.info("connected as %s (%s)", self.cfg["name"], self.device_id)
         hb = asyncio.create_task(self._heartbeat(ws))
         jobs: set[asyncio.Task] = set()
@@ -149,6 +155,10 @@ class Agent:
                     job_tasks[job_id] = t
                     t.add_done_callback(jobs.discard)
                     t.add_done_callback(lambda _t, jid=job_id: job_tasks.pop(jid, None))
+                elif m.get("type") == "job_status_request":
+                    job_id, nonce = m.get("job_id"), m.get("nonce")
+                    if isinstance(job_id, str) and job_id and isinstance(nonce, str) and nonce:
+                        await ws.send(json.dumps(self.job_status(job_id[:64], nonce[:128])))
                 elif m.get("type") == "cancel":
                     t = job_tasks.get(str(m.get("job_id")))
                     if t is not None and not t.done():
@@ -211,27 +221,82 @@ class Agent:
         async with self._job_slots:
             return await asyncio.to_thread(self.host.execute, capability, args)
 
-    async def _handle_job(self, ws, m: dict[str, Any]) -> None:
-        job_id = (m.get("job") or {}).get("job_id")
+    async def _run_job(self, job: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        """Execute an accepted job and journal its signed outcome.
+
+        This runs as its own task so the outcome is recorded even if the session that
+        delivered the job is lost; the control plane can then ask for it later.
+        """
+        job_id = job["job_id"]
+        self._running.add(job_id)
         ok, output, error = False, None, None
         try:
-            job = self._check_job(m)
-            log.info("job %s: %s", job["job_id"], job["capability"])
-            worker = asyncio.create_task(self._execute_host(job["capability"], job.get("args", {})))
-            self._workers.add(worker)
-            worker.add_done_callback(self._workers.discard)
-            output = await asyncio.shield(worker)
+            output = await self._execute_host(job["capability"], job.get("args", {}))
             ok = True
-        except asyncio.CancelledError:
-            raise
         except HostError as exc:
             error = str(exc)
         except Exception as exc:
             log.exception("job failed")
             error = f"internal error: {type(exc).__name__}"
+        finally:
+            self._running.discard(job_id)
         body = {"job_id": job_id, "device_id": self.device_id, "ok": ok, "output": output, "error": error}
+        sig = crypto.sign(self.key, body)
+        if not self.replay.record_result(job_id, body, sig):
+            log.warning("could not journal the outcome of job %s", job_id)
+        return body, sig
+
+    async def _handle_job(self, ws, m: dict[str, Any]) -> None:
+        job_id = (m.get("job") or {}).get("job_id")
+        try:
+            job = self._check_job(m)
+            log.info("job %s: %s", job["job_id"], job["capability"])
+            worker = asyncio.create_task(self._run_job(job))
+            self._workers.add(worker)
+            worker.add_done_callback(self._workers.discard)
+            body, sig = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            raise
+        except HostError as exc:
+            body = {"job_id": job_id, "device_id": self.device_id, "ok": False, "output": None,
+                    "error": str(exc)}
+            sig = crypto.sign(self.key, body)
         try:
             await ws.send(json.dumps({"type": "result", **{k: v for k, v in body.items() if k != "device_id"},
-                                      "sig": crypto.sign(self.key, body)}))
+                                      "sig": sig}))
         except Exception:
             log.warning("could not return result for job %s", job_id)
+
+    def job_status(self, job_id: str, nonce: str) -> dict[str, Any]:
+        """Signed answer to "what happened to this job?", bound to the server's nonce."""
+        record = self.replay.lookup(job_id)
+        if record is None:
+            # Never received: block the id for good before saying so, so it can never run later.
+            if self.replay.tombstone(job_id):
+                record = {"state": "tombstone"}
+            else:
+                record = self.replay.lookup(job_id)
+        ok: bool | None = None
+        error: str | None = None
+        result = result_sig = None
+        if record is None:
+            # The tombstone could not be stored, or the journal's history is incomplete:
+            # refuse to claim "not received" because that would allow a second run.
+            state = "interrupted"
+            error = "agent cannot vouch that the job never ran"
+        elif record["state"] == "tombstone":
+            state = "not_received"
+        elif record["state"] == "accepted":
+            state = "running" if job_id in self._running else "interrupted"
+        else:
+            state = "done"
+            result, result_sig = record.get("result"), record.get("sig")
+            ok = bool(result["ok"]) if result else bool(record.get("ok"))
+            error = result["error"] if result else record.get("error")
+        status = {"purpose": JOB_STATUS_PURPOSE, "job_id": job_id, "device_id": self.device_id,
+                  "nonce": nonce, "state": state, "ok": ok, "error": error}
+        reply = {"type": "job_status", "job_id": job_id, "nonce": nonce, "state": state,
+                 "ok": ok, "error": error, "sig": crypto.sign(self.key, status)}
+        if result is not None:
+            reply.update(result=result, result_sig=result_sig)
+        return reply
