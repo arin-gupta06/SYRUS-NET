@@ -5,11 +5,22 @@ __pycache__/
 .env
 .env.*
 !.env.example
-# runtime state: keys, certs, databases
+# runtime state: keys, tokens, certs, databases (never commit these)
+.syrus/
 .syrus-data/
 .syrus-agent*/
+admin_token
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite3
 # local model and training artifacts
 training/output/
 training/reports/

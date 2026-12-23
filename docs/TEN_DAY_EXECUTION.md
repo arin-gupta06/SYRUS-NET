@@ -1,5 +1,8 @@
 # SYRUS-NET ten-day full-product execution plan
 
+> **Superseded (14 Dec 2026)** by the nine-day v1.0 release plan (Day 1 hygiene and key hardening →
+> Day 9 release sign-off). Kept for its acceptance criteria, which still apply.
+
 This is a full-product build plan, not an MVP plan. The goal is to integrate the
 security kernel, world model, goal engine, model orchestration, Android, voice/fingerprint
 permits, transport and bounded proactivity into one system.

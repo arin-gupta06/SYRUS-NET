@@ -6,7 +6,6 @@ import datetime as dt
 import hashlib
 import ipaddress
 import json
-import os
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -15,6 +14,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import NameOID
+
+from .security import write_secret
 
 
 def b64e(data: bytes) -> str:
@@ -34,28 +35,17 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _restrict(path: Path) -> None:
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
 # ---------------------------------------------------------------- identities
 def generate_identity() -> ed25519.Ed25519PrivateKey:
     return ed25519.Ed25519PrivateKey.generate()
 
 
 def save_private_key(key: ed25519.Ed25519PrivateKey, path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    _restrict(path)
+    write_secret(path, key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
 
 
 def load_private_key(path: Path) -> ed25519.Ed25519PrivateKey:
@@ -152,8 +142,6 @@ def generate_tls(tls_dir: Path, hosts: Iterable[str]) -> None:
     )
 
     (tls_dir / "ca.pem").write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-    (tls_dir / "ca.key").write_bytes(_pem_key(ca_key))
+    write_secret(tls_dir / "ca.key", _pem_key(ca_key))
     (tls_dir / "server.pem").write_bytes(srv_cert.public_bytes(serialization.Encoding.PEM))
-    (tls_dir / "server.key").write_bytes(_pem_key(srv_key))
-    _restrict(tls_dir / "ca.key")
-    _restrict(tls_dir / "server.key")
+    write_secret(tls_dir / "server.key", _pem_key(srv_key))

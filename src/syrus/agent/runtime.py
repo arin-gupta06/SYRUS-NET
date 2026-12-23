@@ -27,6 +27,7 @@ HELLO_PURPOSE = "syrus-agent-hello"
 ENROLL_PURPOSE = "syrus-enroll"
 HEARTBEAT_S = 10
 DEFAULT_COMMANDS = {"hostname": ["hostname"], "whoami": ["whoami"]}
+AGENT_KEY_FILE = "agent_ed25519.pem"
 
 
 def default_agent_dir() -> Path:
@@ -65,9 +66,11 @@ def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
         raise EnrollmentError(f"enrollment refused ({r.status_code}): {r.text}")
     resp = r.json()
     agent_dir.mkdir(parents=True, exist_ok=True)
+    # Lock the directory before writing anything into it.
+    secure_path(agent_dir)
     shared.mkdir(exist_ok=True)
     (agent_dir / "ca.pem").write_bytes(Path(ca_path).read_bytes())
-    crypto.save_private_key(key, agent_dir / "agent_ed25519.pem")
+    crypto.save_private_key(key, agent_dir / AGENT_KEY_FILE)
     cfg = {"server": server, "device_id": resp["device_id"], "name": name,
            "control_public_key": resp["control_public_key"], "roots": roots, "commands": commands}
     (agent_dir / "agent.json").write_text(json.dumps(cfg, indent=2))
@@ -79,7 +82,7 @@ class Agent:
     def __init__(self, agent_dir: Path):
         self.dir = Path(agent_dir)
         self.cfg = json.loads((self.dir / "agent.json").read_text())
-        self.key = crypto.load_private_key(self.dir / "agent_ed25519.pem")
+        self.key = crypto.load_private_key(self.dir / AGENT_KEY_FILE)
         secure_path(self.dir)
         self.device_id: str = self.cfg["device_id"]
         self.control_pub: str = self.cfg["control_public_key"]

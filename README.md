@@ -12,7 +12,10 @@ Planning documents are in [`docs/`](docs/).
 | Independent agent registry (separate agent identity) | `server/app.py`, `server/db.py` | working |
 | Policy gateway (allow / deny / confirm) | `server/policy.py`, `policy.default.yaml` | working |
 | Orchestrator (validate, policy, approval, dispatch) | `server/orchestrator.py` | working |
-| Eera interoperability (independent agent connector) | `D:\Project Work\Eera\syrus_connector` | working |
+| Eera interoperability (independent agent connector) | `<EERA_HOME>/syrus_connector` (in the separate Eera product) | working |
+| Owner-only key/token files (Windows ACLs, POSIX `0600`) | `common/security.py` | working |
+| Durable task/attempt state, approval wait survives restart | `server/db.py`, `server/orchestrator.py` | working |
+| Operator dashboard (session cookie + CSRF) | `server/ui.py` | working |
 | Hash-chained audit log with head anchor | `server/db.py` | working |
 | Device agent + host adapter | `src/syrus/agent` | working |
 | LLM planner (Ollama, Qwen3-8B) | `server/planner.py` | written, **not yet benchmarked** |
@@ -58,10 +61,28 @@ syrus ctl ask "how much free disk does the laptop have?"            # needs Olla
 To enroll a second machine, run `syrus init --host <this-machine-ip-or-name>` first so the certificate covers that
 address, then copy `ca.pem` to the other machine.
 
+## Eera connector location
+
+Eera is a separate product with its own repository, identity and CARE policy. Its connector lives at
+`<EERA_HOME>/syrus_connector`, where `<EERA_HOME>` is wherever you cloned Eera (for example
+`~/src/Eera` or `D:\src\Eera`). Run its tests from that checkout:
+
+```powershell
+$env:PYTHONPATH = "<EERA_HOME>"; python -m unittest tests.test_syrus_connector
+```
+
+## Secret files
+
+`syrus init` and `syrus agent enroll` write private keys and the admin token atomically and lock them to the
+current user before any content is written. On Windows this removes inherited permissions and leaves a single
+full-control entry for your account (`icacls <file>` shows only you). On Linux/macOS files are `0600` and the
+data directory is `0700`. If the lock cannot be applied or verified, the command fails instead of leaving a
+readable key behind. `.gitignore` excludes keys, certificates, tokens and SQLite files.
+
 ## Known limitations
 
 - Transport is TLS over the existing network. A WireGuard overlay (doc 02) is not built yet.
-- Pending approvals and running tasks do not survive a control-plane restart; they are marked `interrupted`.
-- The admin token is a file on the control-plane host. There is no web dashboard yet.
-- Windows file-permission hardening for key files is not implemented (POSIX `chmod 600` is a no-op there).
+- Approval waits survive a control-plane restart. A side-effecting step that was running during a restart is
+  marked `unknown` and not retried; read-only steps are retried.
 - Tasks run steps sequentially, and step results are not fed back to the model.
+- The planner has not been benchmarked.
