@@ -1,0 +1,234 @@
+"""Device agent: enrolls with the control plane and executes signed, approved jobs."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import platform
+import ssl
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+import websockets
+
+from ..common import crypto
+from ..common.capabilities import CATALOG
+from ..common.security import secure_path
+from ..common.net import InsecureEndpoint, validate_server_url, websocket_url
+from .host import HostAdapter, HostError
+from .replay import ReplayStore
+
+log = logging.getLogger("syrus.agent")
+
+HELLO_PURPOSE = "syrus-agent-hello"
+ENROLL_PURPOSE = "syrus-enroll"
+HEARTBEAT_S = 10
+DEFAULT_COMMANDS = {"hostname": ["hostname"], "whoami": ["whoami"]}
+
+
+def default_agent_dir() -> Path:
+    return Path.home() / ".syrus" / "agent"
+
+
+class EnrollmentError(RuntimeError):
+    pass
+
+
+def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
+           roots: list[str] | None = None, commands: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    agent_dir = Path(agent_dir)
+    if (agent_dir / "agent.json").exists():
+        raise EnrollmentError(f"{agent_dir} already holds an enrolled agent")
+    shared = agent_dir / "shared"
+    roots = roots if roots is not None else [str(shared)]
+    commands = commands if commands is not None else DEFAULT_COMMANDS
+
+    key = crypto.generate_identity()
+    pub = crypto.public_b64(key)
+    adapter = HostAdapter(roots, commands)
+    body = {"token": token, "name": name, "os": platform.platform(), "public_key": pub,
+            "proof": crypto.sign(key, {"purpose": ENROLL_PURPOSE, "name": name, "public_key": pub}),
+            "capabilities": adapter.capabilities()}
+    try:
+        server = validate_server_url(server)
+        r = httpx.post(f"{server}/v1/enroll", json=body, verify=str(ca_path), timeout=15)
+    except InsecureEndpoint as exc:
+        raise EnrollmentError(str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise EnrollmentError(f"cannot reach control plane: {exc}") from exc
+    except OSError as exc:
+        raise EnrollmentError(f"cannot read CA file {ca_path}: {exc}") from exc
+    if r.status_code != 200:
+        raise EnrollmentError(f"enrollment refused ({r.status_code}): {r.text}")
+    resp = r.json()
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    shared.mkdir(exist_ok=True)
+    (agent_dir / "ca.pem").write_bytes(Path(ca_path).read_bytes())
+    crypto.save_private_key(key, agent_dir / "agent_ed25519.pem")
+    cfg = {"server": server, "device_id": resp["device_id"], "name": name,
+           "control_public_key": resp["control_public_key"], "roots": roots, "commands": commands}
+    (agent_dir / "agent.json").write_text(json.dumps(cfg, indent=2))
+    secure_path(agent_dir)
+    return cfg
+
+
+class Agent:
+    def __init__(self, agent_dir: Path):
+        self.dir = Path(agent_dir)
+        self.cfg = json.loads((self.dir / "agent.json").read_text())
+        self.key = crypto.load_private_key(self.dir / "agent_ed25519.pem")
+        secure_path(self.dir)
+        self.device_id: str = self.cfg["device_id"]
+        self.control_pub: str = self.cfg["control_public_key"]
+        self.host = HostAdapter(self.cfg.get("roots", []), self.cfg.get("commands", {}))
+        agent_root = self.dir.resolve()
+        for r in self.host.roots:
+            if agent_root == r or agent_root.is_relative_to(r):
+                raise ValueError(f"allowed root {r} contains the agent's key directory; refusing to start")
+        self.replay = ReplayStore(self.dir / "replay.json")
+        max_jobs = int(self.cfg.get("max_concurrent_jobs", 1))
+        self._job_slots = asyncio.Semaphore(max(1, min(max_jobs, 8)))
+        self._workers: set[asyncio.Task] = set()
+        self._stop = asyncio.Event()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # ------------------------------------------------------------------ run
+    async def run_forever(self) -> None:
+        server = validate_server_url(self.cfg["server"])
+        ssl_ctx = ssl.create_default_context(cafile=str(self.dir / "ca.pem"))
+        url = websocket_url(server)
+        delay = 1.0
+        while not self._stop.is_set():
+            try:
+                async with websockets.connect(url, ssl=ssl_ctx if url.startswith("wss") else None,
+                                              max_size=2**24) as ws:
+                    await self._session(ws)
+                    delay = 1.0
+            except InsecureEndpoint:
+                raise
+            except Exception as exc:
+                log.warning("connection lost: %s", exc)
+            if self._stop.is_set():
+                break
+            log.info("reconnecting in %.0fs", delay)
+            try:
+                await asyncio.wait_for(self._stop.wait(), delay)
+            except asyncio.TimeoutError:
+                pass
+            delay = min(delay * 2, 30.0)
+
+    async def _session(self, ws) -> None:
+        msg = json.loads(await asyncio.wait_for(ws.recv(), 10))
+        if msg.get("type") != "challenge":
+            raise ConnectionError("expected challenge")
+        proof = crypto.sign(self.key, {"purpose": HELLO_PURPOSE, "nonce": msg["nonce"], "device_id": self.device_id})
+        await ws.send(json.dumps({"type": "hello", "device_id": self.device_id, "signature": proof,
+                                  "capabilities": self.host.capabilities()}))
+        ready = json.loads(await asyncio.wait_for(ws.recv(), 10))
+        if ready.get("type") != "ready":
+            raise ConnectionError(f"control plane refused session: {ready.get('error', ready)}")
+        log.info("connected as %s (%s)", self.cfg["name"], self.device_id)
+        hb = asyncio.create_task(self._heartbeat(ws))
+        jobs: set[asyncio.Task] = set()
+        job_tasks: dict[str, asyncio.Task] = {}
+        try:
+            async for raw in ws:
+                m = json.loads(raw)
+                if m.get("type") == "job":
+                    t = asyncio.create_task(self._handle_job(ws, m))
+                    jobs.add(t)
+                    job_id = str(m.get("job", {}).get("job_id"))
+                    job_tasks[job_id] = t
+                    t.add_done_callback(jobs.discard)
+                    t.add_done_callback(lambda _t, jid=job_id: job_tasks.pop(jid, None))
+                elif m.get("type") == "cancel":
+                    t = job_tasks.get(str(m.get("job_id")))
+                    if t is not None and not t.done():
+                        t.cancel()
+                elif m.get("type") == "bye":
+                    log.warning("control plane ended session: %s", m.get("reason"))
+                    break
+        finally:
+            hb.cancel()
+            for t in jobs:
+                t.cancel()
+
+    async def _heartbeat(self, ws) -> None:
+        while True:
+            tel = {"cpu_percent": psutil.cpu_percent(), "mem_percent": psutil.virtual_memory().percent,
+                   "time": time.time()}
+            await ws.send(json.dumps({"type": "heartbeat", "telemetry": tel}))
+            await asyncio.sleep(HEARTBEAT_S)
+
+    # ----------------------------------------------------------------- jobs
+    def _check_job(self, m: dict[str, Any]) -> dict[str, Any]:
+        job = m.get("job")
+        if not isinstance(job, dict) or not crypto.verify(self.control_pub, job, str(m.get("sig", ""))):
+            raise HostError("job signature invalid")
+        if job.get("device_id") != self.device_id:
+            raise HostError("job addressed to a different device")
+        now = time.time()
+        if job.get("expires_at", 0) < now:
+            raise HostError("job expired")
+        if not isinstance(job.get("job_id"), str) or not job["job_id"]:
+            raise HostError("job has no valid id")
+        self._check_authorization(job, now)
+        if not self.replay.check_and_add(job["job_id"], float(job["expires_at"]), now):
+            raise HostError("job replay rejected or replay state unavailable")
+        return job
+
+    def _check_authorization(self, job: dict[str, Any], now: float) -> None:
+        """The signed job must carry a policy decision bound to this exact operation."""
+        auth = job.get("authorization")
+        if not isinstance(auth, dict) or auth.get("purpose") != "syrus-execution-grant":
+            raise HostError("job is missing its execution authorization")
+        for field in ("job_id", "device_id", "capability", "args"):
+            if auth.get(field) != job.get(field):
+                raise HostError(f"execution authorization does not match job {field}")
+        if auth.get("expires_at") != job.get("expires_at") or float(auth["expires_at"]) < now:
+            raise HostError("execution authorization expired")
+        if auth.get("policy_effect") not in ("allow", "confirm", "grant"):
+            raise HostError("execution authorization has no valid policy decision")
+        if auth.get("policy_effect") == "confirm" and not auth.get("approval_id"):
+            raise HostError("confirmed operation has no approval")
+        if auth.get("policy_effect") == "grant" and not auth.get("grant_id"):
+            raise HostError("grant-authorized operation has no grant")
+        cap = CATALOG.get(job["capability"])
+        if cap is not None and cap.risk == "high" and not auth.get("approval_id"):
+            raise HostError("high-risk operation has no approval")
+
+    async def _execute_host(self, capability: str, args: dict[str, Any]) -> dict[str, Any]:
+        # The worker owns the concurrency slot until the blocking operation really finishes.
+        # Cancelling the awaiting coroutine must not release a slot while a command still runs.
+        async with self._job_slots:
+            return await asyncio.to_thread(self.host.execute, capability, args)
+
+    async def _handle_job(self, ws, m: dict[str, Any]) -> None:
+        job_id = (m.get("job") or {}).get("job_id")
+        ok, output, error = False, None, None
+        try:
+            job = self._check_job(m)
+            log.info("job %s: %s", job["job_id"], job["capability"])
+            worker = asyncio.create_task(self._execute_host(job["capability"], job.get("args", {})))
+            self._workers.add(worker)
+            worker.add_done_callback(self._workers.discard)
+            output = await asyncio.shield(worker)
+            ok = True
+        except asyncio.CancelledError:
+            raise
+        except HostError as exc:
+            error = str(exc)
+        except Exception as exc:
+            log.exception("job failed")
+            error = f"internal error: {type(exc).__name__}"
+        body = {"job_id": job_id, "device_id": self.device_id, "ok": ok, "output": output, "error": error}
+        try:
+            await ws.send(json.dumps({"type": "result", **{k: v for k, v in body.items() if k != "device_id"},
+                                      "sig": crypto.sign(self.key, body)}))
+        except Exception:
+            log.warning("could not return result for job %s", job_id)

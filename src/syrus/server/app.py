@@ -1,0 +1,497 @@
+"""FastAPI control-plane application."""
+from __future__ import annotations
+
+import json
+import secrets
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..common import crypto
+from ..common.capabilities import CATALOG, catalog_for_prompt
+from ..common.security import secure_path
+from .consent import ConstraintError, validate_constraints
+from .db import Database
+from .hub import Hub, sanitize_capabilities
+from .models import HttpOllamaClient, ModelBroker, ModelRegistry
+from .orchestrator import Orchestrator, PlannerLike
+from .planner import Planner
+from .policy import PolicyEngine
+from .ui import SESSION_COOKIE, add_ui, lookup_session
+from .world import WorldError, WorldModel
+
+ENROLL_PURPOSE = "syrus-enroll"
+MAX_TOKEN_TTL_S = 24 * 3600
+
+
+class EnrollRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(min_length=10, max_length=200)
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+    os: str = Field(max_length=100)
+    public_key: str = Field(max_length=100)
+    proof: str = Field(max_length=200)
+    capabilities: list[dict[str, Any]] = []
+
+
+class TokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tags: list[str] = []
+    ttl_s: int = Field(default=900, ge=60, le=MAX_TOKEN_TTL_S)
+
+
+class IntentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    intent: str = Field(min_length=3, max_length=2000)
+    source_taint: str = Field(default="model", pattern=r"^(owner|trusted|model|untrusted|external|tool_output)$")
+
+
+class DirectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    device: str
+    capability: str
+    args: dict[str, Any] = {}
+    budget: dict[str, Any] | None = None
+    source_taint: str = Field(default="owner", pattern=r"^(owner|trusted|model|untrusted|external|tool_output)$")
+
+
+class AgentDirectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent: str
+    capability: str
+    args: dict[str, Any] = {}
+    budget: dict[str, Any] | None = None
+    source_taint: str = Field(default="owner", pattern=r"^(owner|trusted|model|untrusted|external|tool_output)$")
+
+
+class GrantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subject_type: str = Field(pattern=r"^(device|agent)$")
+    subject: str = Field(min_length=1, max_length=63)
+    capability: str = Field(min_length=1, max_length=64)
+    constraints: dict[str, Any] = {}
+    purpose: str = Field(min_length=3, max_length=300)
+    ttl_s: int = Field(default=3600, ge=60, le=30 * 24 * 3600)
+    max_uses: int | None = Field(default=None, ge=1, le=100000)
+
+
+class PlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    plan: dict[str, Any]
+
+
+class WorldFactRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    subject: str = Field(min_length=1, max_length=128)
+    predicate: str = Field(min_length=1, max_length=128)
+    value: Any
+    sensitivity: str = Field(default="personal", pattern=r"^(public|internal|personal|sensitive)$")
+    ttl_s: int = Field(default=3600, ge=1, le=30 * 24 * 3600)
+    provenance: dict[str, Any] = {}
+
+
+class AgentTokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+    host_device: str
+    capabilities: list[dict[str, Any]] = []
+    ttl_s: int = Field(default=900, ge=60, le=MAX_TOKEN_TTL_S)
+
+
+class AgentEnrollRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(min_length=10, max_length=200)
+    public_key: str = Field(max_length=100)
+    proof: str = Field(max_length=200)
+    capabilities: list[dict[str, Any]] = []
+
+
+def hash_token(token: str) -> str:
+    return crypto.sha256_hex(token.encode())
+
+
+def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_timeout_s: float = 300.0) -> FastAPI:
+    data_dir = Path(data_dir)
+    cfg = json.loads((data_dir / "config.json").read_text())
+    admin_token = (data_dir / "admin_token").read_text().strip()
+    control_key = crypto.load_private_key(data_dir / "control_ed25519.pem")
+    control_pub = crypto.public_b64(control_key)
+
+    data_protected = secure_path(data_dir)
+    db = Database(data_dir / "syrus.db",
+                  audit_signer=lambda payload: crypto.sign(control_key, payload))
+    world = WorldModel(db)
+    policy = PolicyEngine.load(data_dir / "policy.yaml")
+    hub = Hub(db, control_key, world=world)
+    model_broker: ModelBroker | None = None
+    if planner is None:
+        registry_name = cfg.get("model_registry", "models.json")
+        registry_path = data_dir / registry_name
+        if registry_path.exists():
+            registry = ModelRegistry.from_file(registry_path)
+            model_broker = ModelBroker(
+                registry, HttpOllamaClient(cfg["ollama_url"]),
+                db=db, allow_remote=bool(cfg.get("allow_remote_models", False)))
+            planner = model_broker
+        else:
+            planner = Planner(cfg["ollama_url"], cfg["model"])
+    orch = Orchestrator(db, hub, policy, planner,
+                        approval_timeout_s=float(cfg.get("approval_timeout_s", approval_timeout_s)),
+                        max_attempts=int(cfg.get("max_attempts", 3)),
+                        max_target_concurrency=int(cfg.get("max_target_concurrency", 1)),
+                        world=world)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        if model_broker is not None:
+            try:
+                await model_broker.refresh()
+            except Exception as exc:
+                db.audit("model-router", "refresh_failed", {"error": str(exc)[:300]})
+        recovered = await orch.recover()
+        db.audit("server", "server.started", {"recovered_tasks": recovered,
+                                               "data_protected": data_protected})
+        world.record_event("server.started", "system:control", {"recovered_tasks": recovered},
+                           source="system", sensitivity="internal")
+        yield
+        await orch.shutdown()
+        db.audit("server", "server.stopped", {})
+        db.close()
+
+    app = FastAPI(title="SYRUS-NET control plane", version="0.1.0", lifespan=lifespan)
+    app.state.db, app.state.hub, app.state.orch = db, hub, orch
+    app.state.world = world
+
+    def admin(request: Request, authorization: str | None = Header(default=None)) -> None:
+        supplied = (authorization or "").removeprefix("Bearer ").strip()
+        if supplied and secrets.compare_digest(supplied.encode(), admin_token.encode()):
+            return
+        sid = request.cookies.get(SESSION_COOKIE)
+        session = lookup_session(sid) if sid else None
+        if session is None:
+            raise HTTPException(401, "invalid admin token")
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            csrf = request.headers.get("X-CSRF-Token", "")
+            if not csrf or not secrets.compare_digest(csrf.encode(), session["csrf"].encode()):
+                raise HTTPException(403, "invalid CSRF token")
+
+    # ------------------------------------------------------------ device-facing
+    @app.post("/v1/enroll")
+    async def enroll(req: EnrollRequest):
+        if not crypto.verify(req.public_key, {"purpose": ENROLL_PURPOSE, "name": req.name,
+                                              "public_key": req.public_key}, req.proof):
+            raise HTTPException(400, "proof of key possession failed")
+        if db.find_device(req.name):
+            raise HTTPException(409, "a device with that name already exists")
+        tags = db.consume_token(hash_token(req.token))
+        if tags is None:
+            db.audit("server", "enroll.rejected", {"name": req.name})
+            raise HTTPException(403, "enrollment token is invalid, expired or already used")
+        dev = db.add_device(req.name, req.os, req.public_key, tags, sanitize_capabilities(req.capabilities))
+        db.audit("server", "device.enrolled", {"device_id": dev["id"], "name": dev["name"], "tags": tags,
+                                               "fingerprint": crypto.fingerprint(req.public_key)})
+        return {"device_id": dev["id"], "tags": tags, "control_public_key": control_pub}
+
+    @app.websocket("/v1/agent/ws")
+    async def agent_ws(ws: WebSocket):
+        await hub.handle_agent(ws)
+
+    @app.websocket("/v1/agents/ws")
+    async def eera_agent_ws(ws: WebSocket):
+        await hub.handle_eera_agent(ws)
+
+    @app.post("/v1/agents/enroll")
+    async def enroll_agent(req: AgentEnrollRequest):
+        if not crypto.verify(req.public_key, {"purpose": "syrus-agent-enroll",
+                                              "public_key": req.public_key}, req.proof):
+            raise HTTPException(400, "proof of key possession failed")
+        token = db.consume_agent_token(hash_token(req.token))
+        if token is None:
+            raise HTTPException(403, "agent enrollment token is invalid, expired or already used")
+        if db.find_agent(token["name"]):
+            raise HTTPException(409, "an agent with that name already exists")
+        host = db.get_device(token["host_device_id"])
+        if host is None:
+            raise HTTPException(400, "host device no longer exists")
+        allowed = {c["name"] for c in json.loads(token["capabilities"])}
+        offered = [c for c in sanitize_capabilities(req.capabilities) if c["name"] in allowed]
+        agent = db.add_agent(token["name"], host["id"], req.public_key, offered)
+        db.audit("server", "agent.enrolled", {"agent_id": agent["id"], "name": agent["name"],
+                                               "host_device_id": host["id"],
+                                               "fingerprint": crypto.fingerprint(req.public_key)})
+        return {"agent_id": agent["id"], "name": agent["name"], "host_device_id": host["id"],
+                "control_public_key": control_pub}
+
+    # -------------------------------------------------------------- admin-facing
+    @app.get("/v1/health")
+    async def health():
+        return {"ok": True, "time": time.time()}
+
+    @app.post("/v1/admin/enrollment-tokens", dependencies=[Depends(admin)])
+    async def new_token(req: TokenRequest):
+        token = "syr_" + secrets.token_urlsafe(32)
+        db.add_token(hash_token(token), req.tags, time.time() + req.ttl_s)
+        db.audit("user", "enroll.token_created", {"tags": req.tags, "ttl_s": req.ttl_s})
+        return {"token": token, "expires_in_s": req.ttl_s}
+
+    @app.post("/v1/admin/agent-tokens", dependencies=[Depends(admin)])
+    async def new_agent_token(req: AgentTokenRequest):
+        host = db.find_device(req.host_device)
+        if host is None or host["status"] != "active":
+            raise HTTPException(400, "host device must be a registered active device")
+        if db.find_agent(req.name):
+            raise HTTPException(409, "an agent with that name already exists")
+        token = "agt_" + secrets.token_urlsafe(32)
+        db.add_agent_token(hash_token(token), req.name, host["id"],
+                           sanitize_capabilities(req.capabilities), time.time() + req.ttl_s)
+        db.audit("user", "agent.token_created", {"name": req.name, "host_device_id": host["id"]})
+        return {"token": token, "expires_in_s": req.ttl_s}
+
+    @app.get("/v1/agents", dependencies=[Depends(admin)])
+    async def agents():
+        return [{**{k: v for k, v in a.items() if k != "public_key"},
+                 "fingerprint": crypto.fingerprint(a["public_key"]),
+                 "online": hub.is_agent_online(a["id"])} for a in db.list_agents()]
+
+    @app.post("/v1/agents/{ref}/revoke", dependencies=[Depends(admin)])
+    async def revoke_agent(ref: str):
+        agent = db.find_agent(ref)
+        if agent is None:
+            raise HTTPException(404, "no such agent")
+        changed = db.revoke_agent(agent["id"])
+        await hub.disconnect_agent(agent["id"], "agent revoked")
+        db.audit("user", "agent.revoked", {"agent_id": agent["id"], "name": agent["name"]})
+        return {"revoked": True, "was_active": changed}
+
+    @app.get("/v1/devices", dependencies=[Depends(admin)])
+    async def devices():
+        return [{**{k: v for k, v in d.items() if k != "public_key"},
+                 "fingerprint": crypto.fingerprint(d["public_key"]), "online": hub.is_online(d["id"])}
+                for d in db.list_devices()]
+
+    @app.post("/v1/devices/{ref}/revoke", dependencies=[Depends(admin)])
+    async def revoke(ref: str):
+        dev = db.find_device(ref)
+        if dev is None:
+            raise HTTPException(404, "no such device")
+        changed = db.revoke_device(dev["id"])
+        await hub.disconnect(dev["id"], "device revoked")
+        for agent in db.list_agents():
+            if agent["host_device_id"] == dev["id"] and agent["status"] == "active":
+                await hub.disconnect_agent(agent["id"], "host device revoked")
+                db.audit("user", "agent.disconnected", {"agent_id": agent["id"],
+                                                         "reason": "host device revoked"})
+        db.audit("user", "device.revoked", {"device_id": dev["id"], "name": dev["name"]})
+        return {"revoked": True, "was_active": changed}
+
+    @app.get("/v1/capabilities", dependencies=[Depends(admin)])
+    async def capabilities():
+        return catalog_for_prompt()
+
+    @app.get("/v1/models", dependencies=[Depends(admin)])
+    async def models():
+        if model_broker is None:
+            return {"registry": None, "allow_remote": False,
+                    "note": "using legacy single-model planner"}
+        return {"registry": model_broker.registry.public(),
+                "allow_remote": model_broker.allow_remote}
+
+    @app.post("/v1/models/refresh", dependencies=[Depends(admin)])
+    async def refresh_models():
+        if model_broker is None:
+            raise HTTPException(400, "model registry is not configured")
+        try:
+            registry = await model_broker.refresh()
+        except Exception as exc:
+            raise HTTPException(503, str(exc)) from exc
+        db.audit("user", "models.refreshed", {"available": [
+            m["name"] for m in registry["models"] if m["available"]]})
+        return {"registry": registry, "allow_remote": model_broker.allow_remote}
+
+    @app.get("/v1/world", dependencies=[Depends(admin)])
+    async def world_snapshot(subject: str | None = None, trusted_only: bool = False):
+        facts = world.facts(subject=subject, trusted_only=trusted_only)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for fact in facts:
+            grouped.setdefault(fact["subject"], []).append(fact)
+        return {"facts": grouped, "count": len(facts),
+                "subjects": len(grouped)}
+
+    @app.get("/v1/world/facts", dependencies=[Depends(admin)])
+    async def world_facts(subject: str | None = None, predicate: str | None = None,
+                          source: str | None = None, trusted_only: bool = False):
+        return world.facts(subject=subject, predicate=predicate, source=source,
+                           trusted_only=trusted_only)
+
+    @app.post("/v1/world/facts", dependencies=[Depends(admin)], status_code=201)
+    async def create_world_fact(req: WorldFactRequest):
+        try:
+            fact = world.observe(
+                req.subject, req.predicate, req.value, source="owner", confidence=1.0,
+                ttl_s=req.ttl_s, sensitivity=req.sensitivity,
+                provenance={**req.provenance, "via": "api"},
+                event_type="world.fact_asserted",
+                event_data={"predicate": req.predicate, "sensitivity": req.sensitivity})
+        except WorldError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        db.audit("user", "world.fact_asserted", {"fact_id": fact["id"], "subject": req.subject,
+                 "predicate": req.predicate, "sensitivity": req.sensitivity,
+                 "expires_at": fact["expires_at"]})
+        return fact
+
+    @app.delete("/v1/world/facts/{fact_id}", dependencies=[Depends(admin)])
+    async def delete_world_fact(fact_id: str):
+        if not world.remove(fact_id):
+            raise HTTPException(404, "no such fact")
+        db.audit("user", "world.fact_removed", {"fact_id": fact_id})
+        return {"removed": True}
+
+    @app.post("/v1/world/purge-expired", dependencies=[Depends(admin)])
+    async def purge_world():
+        count = world.purge_expired()
+        db.audit("user", "world.purged", {"count": count})
+        return {"purged": count}
+
+    @app.get("/v1/events", dependencies=[Depends(admin)])
+    async def events(subject: str | None = None, event_type: str | None = None,
+                     limit: int = 100, since: float | None = None):
+        return world.events(subject=subject, event_type=event_type,
+                            limit=min(max(limit, 1), 1000), since=since)
+
+    @app.post("/v1/tasks", dependencies=[Depends(admin)], status_code=202)
+    async def submit_intent(req: IntentRequest):
+        try:
+            return orch.submit_intent(req.intent, source_taint=req.source_taint)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/tasks/direct", dependencies=[Depends(admin)], status_code=202)
+    async def submit_direct(req: DirectRequest):
+        try:
+            return orch.submit_direct(req.device, req.capability, req.args, req.budget,
+                                      req.source_taint)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/tasks/agent", dependencies=[Depends(admin)], status_code=202)
+    async def submit_agent_task(req: AgentDirectRequest):
+        try:
+            return orch.submit_agent(req.agent, req.capability, req.args, req.budget,
+                                     req.source_taint)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/tasks/dry-run", dependencies=[Depends(admin)])
+    async def dry_run_direct(req: DirectRequest):
+        return orch.dry_run_target("device", req.device, req.capability, req.args,
+                                   req.source_taint)
+
+    @app.post("/v1/tasks/agent/dry-run", dependencies=[Depends(admin)])
+    async def dry_run_agent(req: AgentDirectRequest):
+        return orch.dry_run_target("agent", req.agent, req.capability, req.args,
+                                   req.source_taint)
+
+    @app.post("/v1/plans/dry-run", dependencies=[Depends(admin)])
+    async def dry_run_plan(req: PlanRequest):
+        return orch.dry_run_plan(req.plan)
+
+    @app.post("/v1/grants", dependencies=[Depends(admin)], status_code=201)
+    async def create_grant(req: GrantRequest):
+        cap = CATALOG.get(req.capability)
+        if cap is None:
+            raise HTTPException(400, f"unknown capability '{req.capability}'")
+        if cap.risk == "high":
+            raise HTTPException(400, "high-risk capabilities always require fresh approval")
+        try:
+            constraints = validate_constraints(req.constraints)
+        except ConstraintError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if req.subject_type == "device":
+            subject = db.find_device(req.subject)
+            if subject is None or subject["status"] != "active":
+                raise HTTPException(400, "subject device is not registered and active")
+        else:
+            subject = db.find_agent(req.subject)
+            if subject is None or subject["status"] != "active":
+                raise HTTPException(400, "subject agent is not registered and active")
+            host = db.get_device(subject["host_device_id"])
+            if host is None or host["status"] != "active":
+                raise HTTPException(400, "agent host device is not active")
+        offered = {c["name"] for c in subject["capabilities"]}
+        if req.capability not in offered:
+            raise HTTPException(400, f"subject does not currently offer '{req.capability}'")
+        grant = db.create_consent_grant(
+            req.subject_type, subject["id"], req.capability, constraints, req.purpose,
+            "user", time.time() + req.ttl_s, req.max_uses)
+        db.audit("user", "grant.created", {"grant_id": grant["id"],
+                 "subject_type": req.subject_type, "subject_id": subject["id"],
+                 "capability": req.capability, "constraints": constraints,
+                 "purpose": req.purpose, "expires_at": grant["expires_at"],
+                 "max_uses": req.max_uses})
+        return grant
+
+    @app.get("/v1/grants", dependencies=[Depends(admin)])
+    async def grants(all: bool = False):
+        return db.list_consent_grants(include_inactive=all)
+
+    @app.post("/v1/grants/{grant_id}/revoke", dependencies=[Depends(admin)])
+    async def revoke_grant(grant_id: str):
+        if db.get_consent_grant(grant_id) is None:
+            raise HTTPException(404, "no such grant")
+        changed = db.revoke_consent_grant(grant_id)
+        if changed:
+            db.audit("user", "grant.revoked", {"grant_id": grant_id})
+        return {"revoked": True, "was_active": changed}
+
+    @app.get("/v1/tasks", dependencies=[Depends(admin)])
+    async def tasks(limit: int = 50):
+        return db.list_tasks(min(max(limit, 1), 200))
+
+    @app.get("/v1/tasks/{task_id}", dependencies=[Depends(admin)])
+    async def task(task_id: str):
+        t = db.get_task(task_id)
+        if t is None:
+            raise HTTPException(404, "no such task")
+        return t
+
+    @app.post("/v1/tasks/{task_id}/cancel", dependencies=[Depends(admin)])
+    async def cancel_task(task_id: str):
+        t = db.get_task(task_id)
+        if t is None:
+            raise HTTPException(404, "no such task")
+        if t.get("finished_at"):
+            raise HTTPException(409, f"task is already {t['status']}")
+        return {"cancel_requested": orch.cancel_task(task_id)}
+
+    @app.get("/v1/tasks/{task_id}/attempts", dependencies=[Depends(admin)])
+    async def task_attempts(task_id: str):
+        if db.get_task(task_id) is None:
+            raise HTTPException(404, "no such task")
+        return db.list_attempts(task_id=task_id)
+
+    @app.get("/v1/approvals", dependencies=[Depends(admin)])
+    async def approvals(status: str | None = "pending"):
+        return db.list_approvals(None if status == "all" else status)
+
+    @app.post("/v1/approvals/{approval_id}/{verb}", dependencies=[Depends(admin)])
+    async def decide(approval_id: str, verb: str):
+        if verb not in ("approve", "deny"):
+            raise HTTPException(400, "verb must be approve or deny")
+        if not orch.decide(approval_id, verb == "approve"):
+            raise HTTPException(404, "no pending approval with that id")
+        return {"ok": True}
+
+    @app.get("/v1/audit", dependencies=[Depends(admin)])
+    async def audit(limit: int = 100):
+        return db.audit_list(min(max(limit, 1), 1000))
+
+    @app.get("/v1/audit/verify", dependencies=[Depends(admin)])
+    async def audit_verify():
+        return db.audit_verify(lambda payload, sig: crypto.verify(control_pub, payload, sig))
+
+    add_ui(app, admin)
+    return app

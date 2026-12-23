@@ -1,0 +1,94 @@
+"""Typed capability catalogue: the single source of truth for what can be requested.
+
+The control plane assigns the risk level. A device can only *offer* capabilities that
+exist here; it cannot invent new ones or change their risk.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class _Args(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SystemInfoArgs(_Args):
+    pass
+
+
+class FsListArgs(_Args):
+    path: str = Field(min_length=1, max_length=1024, description="Directory inside an allowed root")
+    max_entries: int = Field(default=200, ge=1, le=1000)
+
+
+class FsReadArgs(_Args):
+    path: str = Field(min_length=1, max_length=1024, description="File inside an allowed root")
+    max_bytes: int = Field(default=65536, ge=1, le=1_048_576)
+
+
+class TcpCheckArgs(_Args):
+    host: str = Field(min_length=1, max_length=253)
+    port: int = Field(ge=1, le=65535)
+    timeout_s: float = Field(default=3.0, gt=0, le=10)
+
+
+class ExecRunArgs(_Args):
+    command_id: str = Field(min_length=1, max_length=64, description="ID from the device's command allowlist")
+
+
+class EeraTaskArgs(_Args):
+    objective: str = Field(min_length=3, max_length=1000)
+
+
+class EeraMcpCallArgs(_Args):
+    tool: str = Field(min_length=1, max_length=80, pattern=r"^[a-z0-9_]+$")
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Capability:
+    name: str
+    description: str
+    risk: str  # low | medium | high
+    args_model: type[_Args]
+
+
+CATALOG: dict[str, Capability] = {
+    c.name: c
+    for c in [
+        Capability("system.info", "OS, CPU, memory, disk and uptime of a device", "low", SystemInfoArgs),
+        Capability("fs.list", "List a directory inside the device's allowed roots", "low", FsListArgs),
+        Capability("fs.read", "Read a text file inside the device's allowed roots", "medium", FsReadArgs),
+        Capability("net.tcp_check", "Test whether this device can open a TCP connection to host:port", "low", TcpCheckArgs),
+        Capability("exec.run", "Run a pre-approved command (by ID) from the device's allowlist", "high", ExecRunArgs),
+        Capability("eera.status", "Read Eera's local product status", "low", SystemInfoArgs),
+        Capability("eera.mcp.call", "Invoke an allowlisted Eera MCP tool inside the Eera product", "high", EeraMcpCallArgs),
+        Capability("eera.task.submit", "Submit an objective to Eera's internal task engine", "high", EeraTaskArgs),
+    ]
+}
+
+
+def validate_args(capability: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Return normalised args or raise ValueError describing the problem."""
+    cap = CATALOG.get(capability)
+    if cap is None:
+        raise ValueError(f"unknown capability '{capability}'")
+    try:
+        return cap.args_model.model_validate(args).model_dump()
+    except Exception as exc:  # pydantic.ValidationError
+        raise ValueError(f"invalid args for {capability}: {exc}") from exc
+
+
+def catalog_for_prompt() -> list[dict[str, Any]]:
+    return [
+        {
+            "capability": c.name,
+            "description": c.description,
+            "risk": c.risk,
+            "args_schema": c.args_model.model_json_schema().get("properties", {}),
+        }
+        for c in CATALOG.values()
+    ]

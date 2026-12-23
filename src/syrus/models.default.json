@@ -1,0 +1,18 @@
+{
+  "roles": {
+    "planner": ["qwen3:8b", "deepseek-r1:8b", "mistral:latest"],
+    "coder": ["qwen2.5-coder:latest", "qwen3:8b"],
+    "reviewer": ["mistral:latest", "deepseek-r1:8b", "qwen3:8b"],
+    "router": ["llama3.2:1b", "qwen3:8b"],
+    "embedding": ["nomic-embed-text:latest"]
+  },
+  "models": {
+    "qwen3:8b": {"roles": ["planner", "coder"], "local": true, "enabled": true},
+    "qwen2.5-coder:latest": {"roles": ["coder"], "local": true, "enabled": true},
+    "mistral:latest": {"roles": ["reviewer", "planner"], "local": true, "enabled": true},
+    "llama3.2:1b": {"roles": ["router"], "local": true, "enabled": true},
+    "nomic-embed-text:latest": {"roles": ["embedding"], "local": true, "enabled": true},
+    "deepseek-r1:8b": {"roles": ["planner", "reviewer"], "local": true, "enabled": false},
+    "gpt-oss:120b-cloud": {"roles": ["planner", "reviewer"], "local": false, "enabled": false}
+  }
+}

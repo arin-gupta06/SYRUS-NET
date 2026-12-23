@@ -1,0 +1,584 @@
+"""SQLite persistence: devices, enrollment tokens, tasks, approvals and a hash-chained audit log."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+from ..common.crypto import canonical, sha256_hex
+from ..common.redaction import redact_value
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS devices(
+  id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, os TEXT, public_key TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '[]', capabilities TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active', enrolled_at REAL NOT NULL, last_seen REAL,
+  telemetry TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS enrollment_tokens(
+  token_hash TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '[]', expires_at REAL NOT NULL, used_at REAL);
+CREATE TABLE IF NOT EXISTS tasks(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, intent TEXT, status TEXT NOT NULL,
+  data TEXT NOT NULL, created_at REAL NOT NULL, finished_at REAL);
+CREATE TABLE IF NOT EXISTS approvals(
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL, step_id TEXT NOT NULL, device_id TEXT NOT NULL,
+  capability TEXT NOT NULL, args TEXT NOT NULL, risk TEXT NOT NULL, reason TEXT,
+  status TEXT NOT NULL DEFAULT 'pending', created_at REAL NOT NULL, decided_at REAL);
+CREATE TABLE IF NOT EXISTS audit(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, actor TEXT NOT NULL, event TEXT NOT NULL,
+  data TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_state(
+  id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL, hash TEXT NOT NULL,
+  signature TEXT, signed_at REAL);
+CREATE TABLE IF NOT EXISTS agents(
+  id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, host_device_id TEXT NOT NULL,
+  public_key TEXT NOT NULL, capabilities TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS agent_tokens(
+  token_hash TEXT PRIMARY KEY, name TEXT NOT NULL, host_device_id TEXT NOT NULL,
+  capabilities TEXT NOT NULL DEFAULT '[]', expires_at REAL NOT NULL, used_at REAL);
+CREATE TABLE IF NOT EXISTS attempts(
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL, step_id TEXT NOT NULL, attempt_no INTEGER NOT NULL,
+  target_type TEXT NOT NULL, target_id TEXT NOT NULL, idempotency_key TEXT UNIQUE NOT NULL,
+  status TEXT NOT NULL, request TEXT NOT NULL, result TEXT,
+  created_at REAL NOT NULL, started_at REAL, finished_at REAL);
+CREATE INDEX IF NOT EXISTS idx_attempts_task ON attempts(task_id, step_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+CREATE TABLE IF NOT EXISTS consent_grants(
+  id TEXT PRIMARY KEY, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL,
+  capability TEXT NOT NULL, constraints TEXT NOT NULL DEFAULT '{}',
+  purpose TEXT NOT NULL, created_by TEXT NOT NULL, created_at REAL NOT NULL,
+  expires_at REAL NOT NULL, revoked_at REAL, max_uses INTEGER, uses INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_grants_subject ON consent_grants(subject_type, subject_id, capability);
+CREATE TABLE IF NOT EXISTS events(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, ts REAL NOT NULL,
+  type TEXT NOT NULL, subject TEXT NOT NULL, data TEXT NOT NULL,
+  source TEXT NOT NULL, sensitivity TEXT NOT NULL, expires_at REAL);
+CREATE INDEX IF NOT EXISTS idx_events_subject_ts ON events(subject, ts);
+CREATE INDEX IF NOT EXISTS idx_events_type_ts ON events(type, ts);
+CREATE TABLE IF NOT EXISTS world_facts(
+  id TEXT PRIMARY KEY, subject TEXT NOT NULL, predicate TEXT NOT NULL,
+  value TEXT NOT NULL, source TEXT NOT NULL, confidence REAL NOT NULL,
+  observed_at REAL NOT NULL, expires_at REAL NOT NULL,
+  sensitivity TEXT NOT NULL, provenance TEXT NOT NULL,
+  UNIQUE(subject, predicate, source));
+CREATE INDEX IF NOT EXISTS idx_world_subject ON world_facts(subject, predicate);
+CREATE INDEX IF NOT EXISTS idx_world_expiry ON world_facts(expires_at);
+CREATE TABLE IF NOT EXISTS goals(
+  id TEXT PRIMARY KEY, objective TEXT NOT NULL, status TEXT NOT NULL,
+  data TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+  finished_at REAL);
+CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status);
+"""
+
+GENESIS = "0" * 64
+AuditSigner = Callable[[dict[str, Any]], str]
+AuditVerifier = Callable[[dict[str, Any], str], bool]
+
+
+class Database:
+    def __init__(self, path: Path | str, audit_signer: AuditSigner | None = None):
+        self._conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._lock = threading.RLock()
+        self._audit_signer = audit_signer
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(SCHEMA)
+            self._ensure_column("audit_state", "signature", "TEXT")
+            self._ensure_column("audit_state", "signed_at", "REAL")
+            self._conn.execute("PRAGMA user_version=2")
+            if self._conn.execute("SELECT 1 FROM audit_state WHERE id=1").fetchone() is None:
+                last = self._conn.execute("SELECT seq,hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+                self._conn.execute("INSERT INTO audit_state(id,seq,hash) VALUES(1,?,?)",
+                                   (last["seq"] if last else 0, last["hash"] if last else GENESIS))
+            self._sign_audit_head()
+
+    def _ensure_column(self, table: str, column: str, decl: str) -> None:
+        columns = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in columns:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+    def _sign_audit_head(self) -> None:
+        if self._audit_signer is None:
+            return
+        row = self._conn.execute(
+            "SELECT seq,hash,signature FROM audit_state WHERE id=1").fetchone()
+        if row is None or row["signature"]:
+            return
+        now = time.time()
+        payload = {"purpose": "syrus-audit-head", "seq": row["seq"], "hash": row["hash"],
+                   "signed_at": now}
+        signature = self._audit_signer(payload)
+        self._conn.execute("UPDATE audit_state SET signature=?, signed_at=? WHERE id=1",
+                           (signature, now))
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _all(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, params).fetchall()]
+
+    def _one(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:
+        rows = self._all(sql, params)
+        return rows[0] if rows else None
+
+    def _exec(self, sql: str, params: tuple = ()) -> int:
+        with self._lock:
+            return self._conn.execute(sql, params).rowcount
+
+    # ------------------------------------------------------------- audit
+    def audit(self, actor: str, event: str, data: dict[str, Any] | None = None) -> None:
+        data = redact_value(data or {})
+        with self._lock:
+            # Serialise append + chain-head update so two writers cannot fork the chain.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
+                prev = row["hash"] if row else GENESIS
+                ts = round(time.time(), 6)
+                h = sha256_hex(canonical({"ts": ts, "actor": actor, "event": event, "data": data, "prev": prev}))
+                cur = self._conn.execute(
+                    "INSERT INTO audit(ts,actor,event,data,prev_hash,hash) VALUES(?,?,?,?,?,?)",
+                    (ts, actor, event, json.dumps(data, sort_keys=True), prev, h),
+                )
+                seq = cur.lastrowid
+                signed_at = time.time()
+                payload = {"purpose": "syrus-audit-head", "seq": seq, "hash": h,
+                           "signed_at": signed_at}
+                signature = self._audit_signer(payload) if self._audit_signer else None
+                self._conn.execute(
+                    "UPDATE audit_state SET seq=?, hash=?, signature=?, signed_at=? WHERE id=1",
+                    (seq, h, signature, signed_at))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def audit_list(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM audit ORDER BY seq DESC LIMIT ?", (limit,))
+        for r in rows:
+            r["data"] = json.loads(r["data"])
+        return rows
+
+    def audit_verify(self, verifier: AuditVerifier | None = None) -> dict[str, Any]:
+        prev = GENESIS
+        count = 0
+        last_seq = 0
+        for r in self._all("SELECT * FROM audit ORDER BY seq ASC"):
+            expect = sha256_hex(canonical({
+                "ts": r["ts"], "actor": r["actor"], "event": r["event"],
+                "data": json.loads(r["data"]), "prev": prev}))
+            if r["prev_hash"] != prev or r["hash"] != expect:
+                return {"ok": False, "broken_at": r["seq"], "checked": count,
+                        "signature_ok": False}
+            prev = r["hash"]
+            last_seq = r["seq"]
+            count += 1
+        anchor = self._one("SELECT seq,hash,signature,signed_at FROM audit_state WHERE id=1")
+        if anchor and (anchor["seq"] != last_seq or anchor["hash"] != prev):
+            return {"ok": False, "broken_at": last_seq + 1, "checked": count,
+                    "reason": "audit tail is missing or does not match the recorded head",
+                    "signature_ok": False}
+        signature_ok: bool | None = None
+        if verifier is not None:
+            if not anchor or not anchor["signature"]:
+                return {"ok": False, "broken_at": last_seq, "checked": count,
+                        "reason": "audit head has no signature", "signature_ok": False}
+            payload = {"purpose": "syrus-audit-head", "seq": anchor["seq"], "hash": anchor["hash"],
+                       "signed_at": anchor["signed_at"]}
+            signature_ok = verifier(payload, anchor["signature"])
+            if not signature_ok:
+                return {"ok": False, "broken_at": last_seq, "checked": count,
+                        "reason": "audit head signature is invalid", "signature_ok": False}
+        return {"ok": True, "checked": count, "head_seq": last_seq, "head_hash": prev,
+                "signature_ok": signature_ok}
+
+    # ------------------------------------------------------ enrollment tokens
+    def add_token(self, token_hash: str, tags: list[str], expires_at: float) -> None:
+        self._exec("INSERT INTO enrollment_tokens(token_hash,tags,expires_at) VALUES(?,?,?)",
+                   (token_hash, json.dumps(tags), expires_at))
+
+    def consume_token(self, token_hash: str) -> list[str] | None:
+        """Atomically consume a token; safe against concurrent processes."""
+        with self._lock:
+            now = time.time()
+            changed = self._exec(
+                "UPDATE enrollment_tokens SET used_at=? "
+                "WHERE token_hash=? AND used_at IS NULL AND expires_at>=?",
+                (now, token_hash, now))
+            if changed != 1:
+                return None
+            row = self._one("SELECT tags FROM enrollment_tokens WHERE token_hash=?", (token_hash,))
+            return json.loads(row["tags"]) if row else None
+
+    # ----------------------------------------------------------------- devices
+    @staticmethod
+    def _device(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        for k in ("tags", "capabilities", "telemetry"):
+            row[k] = json.loads(row[k])
+        return row
+
+    def add_device(self, name: str, os_name: str, public_key: str, tags: list[str],
+                   capabilities: list[dict[str, Any]]) -> dict[str, Any]:
+        did = "dev_" + uuid.uuid4().hex[:12]
+        self._exec(
+            "INSERT INTO devices(id,name,os,public_key,tags,capabilities,enrolled_at) VALUES(?,?,?,?,?,?,?)",
+            (did, name, os_name, public_key, json.dumps(tags), json.dumps(capabilities), time.time()))
+        return self.get_device(did)  # type: ignore[return-value]
+
+    def get_device(self, device_id: str) -> dict[str, Any] | None:
+        return self._device(self._one("SELECT * FROM devices WHERE id=?", (device_id,)))
+
+    def find_device(self, ref: str) -> dict[str, Any] | None:
+        """Look up by id or (case-insensitive) name."""
+        return self._device(self._one(
+            "SELECT * FROM devices WHERE id=? OR lower(name)=lower(?)", (ref, ref)))
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        return [self._device(r) for r in self._all("SELECT * FROM devices ORDER BY name")]  # type: ignore[misc]
+
+    def update_device_capabilities(self, device_id: str, capabilities: list[dict[str, Any]]) -> None:
+        self._exec("UPDATE devices SET capabilities=? WHERE id=?", (json.dumps(capabilities), device_id))
+
+    def touch_device(self, device_id: str, telemetry: dict[str, Any] | None = None) -> None:
+        if telemetry is None:
+            self._exec("UPDATE devices SET last_seen=? WHERE id=?", (time.time(), device_id))
+        else:
+            self._exec("UPDATE devices SET last_seen=?, telemetry=? WHERE id=?",
+                       (time.time(), json.dumps(telemetry), device_id))
+
+    def revoke_device(self, device_id: str) -> bool:
+        return self._exec("UPDATE devices SET status='revoked' WHERE id=? AND status='active'", (device_id,)) > 0
+
+    # ------------------------------------------------------------------- tasks
+    def save_task(self, task: dict[str, Any]) -> None:
+        safe_task = redact_value(task)
+        with self._lock:
+            self._exec(
+                "INSERT INTO tasks(id,kind,intent,status,data,created_at,finished_at) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET status=excluded.status,data=excluded.data,finished_at=excluded.finished_at",
+                (safe_task["id"], safe_task["kind"], safe_task.get("intent"), safe_task["status"],
+                 json.dumps(safe_task, default=str), safe_task["created_at"], safe_task.get("finished_at")))
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT data FROM tasks WHERE id=?", (task_id,))
+        return json.loads(row["data"]) if row else None
+
+    def list_tasks(self, limit: int = 50) -> list[dict[str, Any]]:
+        return [json.loads(r["data"]) for r in self._all(
+            "SELECT data FROM tasks ORDER BY created_at DESC LIMIT ?", (limit,))]
+
+    def list_active_tasks(self) -> list[dict[str, Any]]:
+        return [json.loads(r["data"]) for r in self._all(
+            "SELECT data FROM tasks WHERE status IN ('planning','running','awaiting_approval') "
+            "ORDER BY created_at")]
+
+    def interrupt_running_tasks(self) -> int:
+        """Legacy fallback: mark all unfinished tasks interrupted (used by old tooling)."""
+        n = 0
+        for t in self.list_active_tasks():
+            t["status"] = "interrupted"
+            t["finished_at"] = time.time()
+            for s in t.get("steps", []):
+                if s["status"] in ("pending", "running", "awaiting_approval"):
+                    s["status"] = "interrupted"
+            self.save_task(t)
+            n += 1
+        return n
+
+    # --------------------------------------------------------------- approvals
+    def add_approval(self, task_id: str, step_id: str, device_id: str, capability: str,
+                     args: dict[str, Any], risk: str, reason: str) -> str:
+        aid = "apr_" + uuid.uuid4().hex[:10]
+        self._exec(
+            "INSERT INTO approvals(id,task_id,step_id,device_id,capability,args,risk,reason,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            (aid, task_id, step_id, device_id, capability, json.dumps(args), risk, reason, time.time()))
+        return aid
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM approvals WHERE id=?", (approval_id,))
+        if row:
+            row["args"] = json.loads(row["args"])
+        return row
+
+    def get_pending_approval(self, task_id: str, step_id: str) -> dict[str, Any] | None:
+        row = self._one(
+            "SELECT * FROM approvals WHERE task_id=? AND step_id=? AND status='pending' "
+            "ORDER BY created_at DESC LIMIT 1", (task_id, step_id))
+        if row:
+            row["args"] = json.loads(row["args"])
+        return row
+
+    def list_approvals_for_task(self, task_id: str) -> list[dict[str, Any]]:
+        rows = self._all("SELECT * FROM approvals WHERE task_id=? ORDER BY created_at", (task_id,))
+        for r in rows:
+            r["args"] = json.loads(r["args"])
+        return rows
+
+    def list_approvals(self, status: str | None = "pending") -> list[dict[str, Any]]:
+        rows = (self._all("SELECT * FROM approvals WHERE status=? ORDER BY created_at", (status,))
+                if status else self._all("SELECT * FROM approvals ORDER BY created_at DESC LIMIT 100"))
+        for r in rows:
+            r["args"] = json.loads(r["args"])
+        return rows
+
+    def decide_approval(self, approval_id: str, status: str) -> bool:
+        return self._exec(
+            "UPDATE approvals SET status=?, decided_at=? WHERE id=? AND status='pending'",
+            (status, time.time(), approval_id)) > 0
+
+    def expire_approval(self, approval_id: str) -> None:
+        self._exec("UPDATE approvals SET status='expired', decided_at=? WHERE id=? AND status='pending'",
+                   (time.time(), approval_id))
+
+    def expire_pending_approvals(self) -> None:
+        self._exec("UPDATE approvals SET status='expired', decided_at=? WHERE status='pending'", (time.time(),))
+
+    # ---------------------------------------------------------------- attempts
+    def create_attempt(self, task_id: str, step_id: str, attempt_no: int, target_type: str,
+                       target_id: str, idempotency_key: str, request: dict[str, Any]) -> dict[str, Any]:
+        aid = "att_" + uuid.uuid4().hex[:12]
+        self._exec(
+            "INSERT INTO attempts(id,task_id,step_id,attempt_no,target_type,target_id,"
+            "idempotency_key,status,request,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (aid, task_id, step_id, attempt_no, target_type, target_id, idempotency_key,
+             "created", json.dumps(request), time.time()))
+        return self.get_attempt(aid)  # type: ignore[return-value]
+
+    def get_attempt(self, attempt_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM attempts WHERE id=?", (attempt_id,))
+        if row:
+            row["request"] = json.loads(row["request"])
+            row["result"] = json.loads(row["result"]) if row["result"] else None
+        return row
+
+    def list_attempts(self, task_id: str | None = None, step_id: str | None = None,
+                      limit: int = 200) -> list[dict[str, Any]]:
+        if task_id and step_id:
+            rows = self._all("SELECT * FROM attempts WHERE task_id=? AND step_id=? "
+                             "ORDER BY attempt_no LIMIT ?", (task_id, step_id, limit))
+        elif task_id:
+            rows = self._all("SELECT * FROM attempts WHERE task_id=? ORDER BY created_at LIMIT ?",
+                             (task_id, limit))
+        else:
+            rows = self._all("SELECT * FROM attempts ORDER BY created_at DESC LIMIT ?", (limit,))
+        for r in rows:
+            r["request"] = json.loads(r["request"])
+            r["result"] = json.loads(r["result"]) if r["result"] else None
+        return rows
+
+    def start_attempt(self, attempt_id: str) -> None:
+        self._exec("UPDATE attempts SET status='running', started_at=? WHERE id=?", (time.time(), attempt_id))
+
+    def finish_attempt(self, attempt_id: str, status: str, result: dict[str, Any] | None = None) -> None:
+        self._exec("UPDATE attempts SET status=?, result=?, finished_at=? WHERE id=?",
+                   (status, json.dumps(result) if result is not None else None, time.time(), attempt_id))
+
+    # ---------------------------------------------------------- consent grants
+    def create_consent_grant(self, subject_type: str, subject_id: str, capability: str,
+                             constraints: dict[str, Any], purpose: str, created_by: str,
+                             expires_at: float, max_uses: int | None) -> dict[str, Any]:
+        gid = "grt_" + uuid.uuid4().hex[:12]
+        self._exec(
+            "INSERT INTO consent_grants(id,subject_type,subject_id,capability,constraints,purpose,"
+            "created_by,created_at,expires_at,max_uses) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (gid, subject_type, subject_id, capability, json.dumps(constraints), purpose,
+             created_by, time.time(), expires_at, max_uses))
+        return self.get_consent_grant(gid)  # type: ignore[return-value]
+
+    @staticmethod
+    def _grant(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        row["constraints"] = json.loads(row["constraints"])
+        return row
+
+    def get_consent_grant(self, grant_id: str) -> dict[str, Any] | None:
+        return self._grant(self._one("SELECT * FROM consent_grants WHERE id=?", (grant_id,)))
+
+    def list_consent_grants(self, include_inactive: bool = False) -> list[dict[str, Any]]:
+        if include_inactive:
+            rows = self._all("SELECT * FROM consent_grants ORDER BY created_at DESC LIMIT 500")
+        else:
+            rows = self._all(
+                "SELECT * FROM consent_grants WHERE revoked_at IS NULL AND expires_at>? "
+                "AND (max_uses IS NULL OR uses<max_uses) ORDER BY created_at DESC",
+                (time.time(),))
+        return [self._grant(r) for r in rows]  # type: ignore[misc]
+
+    def revoke_consent_grant(self, grant_id: str) -> bool:
+        return self._exec(
+            "UPDATE consent_grants SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+            (time.time(), grant_id)) > 0
+
+    def list_usable_grants(self, subject_type: str, subject_id: str,
+                           capability: str) -> list[dict[str, Any]]:
+        rows = self._all(
+            "SELECT * FROM consent_grants WHERE subject_type=? AND subject_id=? AND capability=? "
+            "AND revoked_at IS NULL AND expires_at>? AND (max_uses IS NULL OR uses<max_uses) "
+            "ORDER BY created_at", (subject_type, subject_id, capability, time.time()))
+        return [self._grant(r) for r in rows]  # type: ignore[misc]
+
+    def consume_consent_grant(self, grant_id: str) -> bool:
+        with self._lock:
+            return self._exec(
+                "UPDATE consent_grants SET uses=uses+1 WHERE id=? AND revoked_at IS NULL "
+                "AND expires_at>? AND (max_uses IS NULL OR uses<max_uses)",
+                (grant_id, time.time())) == 1
+
+    # --------------------------------------------------------------- world/events
+    def append_event(self, event_id: str, ts: float, event_type: str, subject: str,
+                     data: dict[str, Any], source: str, sensitivity: str,
+                     expires_at: float | None) -> None:
+        safe = redact_value(data)
+        self._exec(
+            "INSERT INTO events(id,ts,type,subject,data,source,sensitivity,expires_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (event_id, ts, event_type, subject, json.dumps(safe, sort_keys=True),
+             source, sensitivity, expires_at))
+
+    def list_events(self, subject: str | None = None, event_type: str | None = None,
+                    limit: int = 100, since: float | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if subject:
+            clauses.append("subject=?")
+            params.append(subject)
+        if event_type:
+            clauses.append("type=?")
+            params.append(event_type)
+        if since is not None:
+            clauses.append("ts>=?")
+            params.append(since)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        rows = self._all(f"SELECT * FROM events{where} ORDER BY seq DESC LIMIT ?", tuple(params))
+        for row in rows:
+            row["data"] = json.loads(row["data"])
+        return rows
+
+    def upsert_fact(self, fact: dict[str, Any]) -> None:
+        safe = redact_value(fact)
+        self._exec(
+            "INSERT INTO world_facts(id,subject,predicate,value,source,confidence,observed_at,"
+            "expires_at,sensitivity,provenance) VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(subject,predicate,source) DO UPDATE SET id=excluded.id,value=excluded.value,"
+            "confidence=excluded.confidence,observed_at=excluded.observed_at,"
+            "expires_at=excluded.expires_at,sensitivity=excluded.sensitivity,"
+            "provenance=excluded.provenance",
+            (safe["id"], safe["subject"], safe["predicate"], json.dumps(safe["value"], sort_keys=True),
+             safe["source"], safe["confidence"], safe["observed_at"], safe["expires_at"],
+             safe["sensitivity"], json.dumps(safe["provenance"], sort_keys=True)))
+
+    def delete_fact(self, fact_id: str) -> bool:
+        return self._exec("DELETE FROM world_facts WHERE id=?", (fact_id,)) > 0
+
+    def list_facts(self, subject: str | None = None, predicate: str | None = None,
+                   include_expired: bool = False, limit: int = 1000) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if subject:
+            clauses.append("subject=?")
+            params.append(subject)
+        if predicate:
+            clauses.append("predicate=?")
+            params.append(predicate)
+        if not include_expired:
+            clauses.append("expires_at>?")
+            params.append(time.time())
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(limit)
+        rows = self._all(
+            f"SELECT * FROM world_facts{where} ORDER BY observed_at DESC LIMIT ?", tuple(params))
+        for row in rows:
+            row["value"] = json.loads(row["value"])
+            row["provenance"] = json.loads(row["provenance"])
+        return rows
+
+    def purge_expired_facts(self, now: float | None = None) -> int:
+        return self._exec("DELETE FROM world_facts WHERE expires_at<=?", (now or time.time(),))
+
+    # ------------------------------------------------------------------- goals
+    def save_goal(self, goal: dict[str, Any]) -> None:
+        safe = redact_value(goal)
+        self._exec(
+            "INSERT INTO goals(id,objective,status,data,created_at,updated_at,finished_at) "
+            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET objective=excluded.objective,"
+            "status=excluded.status,data=excluded.data,updated_at=excluded.updated_at,"
+            "finished_at=excluded.finished_at",
+            (safe["id"], safe["objective"], safe["status"], json.dumps(safe, default=str),
+             safe["created_at"], safe["updated_at"], safe.get("finished_at")))
+
+    def get_goal(self, goal_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT data FROM goals WHERE id=?", (goal_id,))
+        return json.loads(row["data"]) if row else None
+
+    def list_goals(self, status: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        if status:
+            rows = self._all("SELECT data FROM goals WHERE status=? ORDER BY created_at DESC LIMIT ?",
+                             (status, limit))
+        else:
+            rows = self._all("SELECT data FROM goals ORDER BY created_at DESC LIMIT ?", (limit,))
+        return [json.loads(r["data"]) for r in rows]
+
+    def list_active_goals(self) -> list[dict[str, Any]]:
+        rows = self._all(
+            "SELECT data FROM goals WHERE status IN ('draft','planned','awaiting_permit','active','paused') "
+            "ORDER BY created_at")
+        return [json.loads(r["data"]) for r in rows]
+
+    # ------------------------------------------------------------------ agents
+    def add_agent_token(self, token_hash: str, name: str, host_device_id: str,
+                        capabilities: list[dict[str, Any]], expires_at: float) -> None:
+        self._exec(
+            "INSERT INTO agent_tokens(token_hash,name,host_device_id,capabilities,expires_at) VALUES(?,?,?,?,?)",
+            (token_hash, name, host_device_id, json.dumps(capabilities), expires_at))
+
+    def consume_agent_token(self, token_hash: str) -> dict[str, Any] | None:
+        with self._lock:
+            now = time.time()
+            changed = self._exec(
+                "UPDATE agent_tokens SET used_at=? WHERE token_hash=? "
+                "AND used_at IS NULL AND expires_at>=?", (now, token_hash, now))
+            if changed != 1:
+                return None
+            return self._one("SELECT * FROM agent_tokens WHERE token_hash=?", (token_hash,))
+
+    def add_agent(self, name: str, host_device_id: str, public_key: str,
+                  capabilities: list[dict[str, Any]]) -> dict[str, Any]:
+        aid = "agt_" + uuid.uuid4().hex[:12]
+        self._exec(
+            "INSERT INTO agents(id,name,host_device_id,public_key,capabilities,created_at) VALUES(?,?,?,?,?,?)",
+            (aid, name, host_device_id, public_key, json.dumps(capabilities), time.time()))
+        return self.get_agent(aid)  # type: ignore[return-value]
+
+    def _agent(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        row["capabilities"] = json.loads(row["capabilities"])
+        return row
+
+    def get_agent(self, agent_id: str) -> dict[str, Any] | None:
+        return self._agent(self._one("SELECT * FROM agents WHERE id=?", (agent_id,)))
+
+    def find_agent(self, ref: str) -> dict[str, Any] | None:
+        return self._agent(self._one(
+            "SELECT * FROM agents WHERE id=? OR lower(name)=lower(?)", (ref, ref)))
+
+    def list_agents(self) -> list[dict[str, Any]]:
+        return [self._agent(r) for r in self._all("SELECT * FROM agents ORDER BY name")]  # type: ignore[misc]
+
+    def update_agent_capabilities(self, agent_id: str, capabilities: list[dict[str, Any]]) -> None:
+        self._exec("UPDATE agents SET capabilities=? WHERE id=?", (json.dumps(capabilities), agent_id))
+
+    def revoke_agent(self, agent_id: str) -> bool:
+        return self._exec("UPDATE agents SET status='revoked' WHERE id=? AND status='active'", (agent_id,)) > 0

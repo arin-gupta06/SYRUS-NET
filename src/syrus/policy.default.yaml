@@ -1,0 +1,19 @@
+# SYRUS-NET policy. First matching rule wins. Anything unmatched falls to `default`.
+# Match keys (all optional, all must match): capability (glob), risk, device (glob), tag.
+# Effects: allow | deny | confirm (needs a human approval before dispatch).
+default: deny
+rules:
+  - name: never-exec-on-untrusted
+    match: { capability: "exec.*", tag: untrusted }
+    effect: deny
+    reason: Devices tagged "untrusted" can never run commands.
+
+  - name: read-only-low-risk
+    match: { risk: low }
+    effect: allow
+    reason: Low-risk, read-only operations.
+
+  - name: confirm-medium-and-high
+    match: { risk: [medium, high] }
+    effect: confirm
+    reason: Sensitive operation requires explicit approval.
