@@ -87,5 +87,8 @@ readable key behind. `.gitignore` excludes keys, certificates, tokens and SQLite
   device for a signed, nonce-bound outcome: its result is adopted if it ran, it is re-sent once if the device
   proves it never received it, and otherwise it is marked `unknown` and not retried. Eera agent jobs cannot be
   queried this way yet and are marked `unknown`.
-- Tasks run steps sequentially, and step results are not fed back to the model.
+- Multi-step intents: when the model sets `needs_followup`, finished step results are fed back as filtered,
+  size-capped JSON inside random-boundary `UNTRUSTED_TOOL_OUTPUT` markers. Every follow-up step is re-validated
+  (schema, live registry, policy), carries `tool_output` taint so it can never use a consent grant, and is bounded
+  by `max_replans` (default 3), `max_steps` and the task time budget. Steps within a task run sequentially.
 - The planner has not been benchmarked.

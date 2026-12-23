@@ -225,23 +225,12 @@ class ModelBroker:
 
     async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any],
                    feedback: str | None = None,
-                   previous_plan: dict[str, Any] | None = None) -> dict[str, Any]:
-        from .planner import SYSTEM_PROMPT, relevant_capabilities
+                   previous_plan: dict[str, Any] | None = None,
+                   observations: str | None = None) -> dict[str, Any]:
+        from .planner import build_messages
 
         spec = await self.select("planner", allow_remote=False)
-        registry = devices if isinstance(devices, dict) else {"devices": devices}
-        registry = {**registry, "capabilities": relevant_capabilities(registry)}
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT + "\n\nREGISTRY:\n" + json.dumps(
-                registry, separators=(",", ":"))},
-            {"role": "user", "content": intent},
-        ]
-        if previous_plan is not None:
-            messages.append({"role": "assistant", "content": json.dumps(previous_plan)})
-        if feedback:
-            messages.append({"role": "user", "content":
-                             "Your previous plan was rejected by the validator:\n" + feedback +
-                             "\nReturn a corrected plan using only valid devices, capabilities and arguments."})
+        messages = build_messages(intent, devices, feedback, previous_plan, observations)
         self._audit_selection("planner", spec, intent)
         response = await self.client.chat(
             spec.name, messages, json_schema=PLAN_SCHEMA,

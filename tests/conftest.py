@@ -21,12 +21,16 @@ class FakePlanner:
         self.calls: list[dict[str, Any]] = []
 
     async def plan(self, intent: str, devices: list[dict[str, Any]], feedback: str | None = None,
-                   previous_plan: dict[str, Any] | None = None) -> dict[str, Any]:
-        self.calls.append({"intent": intent, "devices": devices, "feedback": feedback,
-                           "previous_plan": previous_plan})
+                   previous_plan: dict[str, Any] | None = None,
+                   observations: str | None = None) -> dict[str, Any]:
+        call = {"intent": intent, "devices": devices, "feedback": feedback,
+                "previous_plan": previous_plan, "observations": observations}
+        self.calls.append(call)
         if not self.responses:
             raise AssertionError("planner called more times than expected")
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        # A response may be a function of the call, to model a planner reacting to results.
+        return response(call) if callable(response) else response
 
 
 class FakeHub:

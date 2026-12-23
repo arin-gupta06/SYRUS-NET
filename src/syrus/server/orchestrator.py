@@ -10,6 +10,7 @@ from typing import Any, Protocol
 from ..common.capabilities import CATALOG, validate_args
 from .consent import select_grant
 from .db import Database
+from .feedback import render_observations
 from .hub import Hub
 from .planner import PlanPayload, PlannerError
 from .policy import Decision, PolicyEngine
@@ -28,13 +29,16 @@ DEFAULT_BUDGET = {
     "max_dispatch_attempts": 12,
     "max_duration_s": 600,
     "max_result_bytes": 4 * 1024 * 1024,
+    "max_replans": 3,
 }
 BUDGET_LIMITS = {
     "max_steps": (1, 10),
     "max_dispatch_attempts": (1, 50),
     "max_duration_s": (5, 3600),
     "max_result_bytes": (1024, 16 * 1024 * 1024),
+    "max_replans": (0, 5),
 }
+PLANNER_CALL_TIMEOUT_S = 180.0
 
 
 def normalize_budget(raw: dict[str, Any] | None) -> dict[str, int]:
@@ -52,6 +56,8 @@ def normalize_budget(raw: dict[str, Any] | None) -> dict[str, int]:
 
 
 class PlannerLike(Protocol):
+    """Planners receive ``observations`` (keyword) only for follow-up rounds."""
+
     async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any],
                    feedback: str | None = None,
                    previous_plan: dict[str, Any] | None = None) -> dict[str, Any]: ...
@@ -383,41 +389,173 @@ class Orchestrator:
 
     async def _run_intent(self, task: dict[str, Any]) -> None:
         try:
-            feedback: str | None = None
-            previous_plan: dict[str, Any] | None = None
-            steps: list[dict[str, Any]] = []
-            for attempt in range(2):  # one bounded repair attempt
-                plan = await self.planner.plan(task["intent"], self.registry_view(), feedback, previous_plan)
-                self.db.audit("model", "plan.proposed", {"task_id": task["id"], "attempt": attempt, "plan": plan})
-                payload, errors = self._parse_plan(plan)
-                if not errors:
-                    assert payload is not None
-                    if payload.clarification and payload.steps:
-                        errors = ["plan cannot contain both clarification and executable steps"]
-                    elif payload.clarification:
-                        task["clarification"] = payload.clarification
-                        self._finish(task, "needs_clarification")
-                        return
-                    elif not payload.steps:
-                        errors = ["plan has no steps and no clarification"]
-                    else:
-                        steps, errors = self.validate_plan(payload)
-                if not errors:
-                    break
-                previous_plan = plan
-                feedback = "\n".join(f"- {e}" for e in errors)
-                self.db.audit("orchestrator", "plan.rejected", {"task_id": task["id"], "errors": errors})
-            else:
-                self._finish(task, "failed", "plan failed validation: " + (feedback or "unknown error"))
-                return
-            task["steps"] = steps
-            await self._execute(task)
+            task["planning"] = {"round": 0, "needs_followup": False, "stopped": None}
+            if await self._plan_round(task, observations=None):
+                await self._intent_loop(task)
         except PlannerError as exc:
             self._finish(task, "failed", str(exc))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # never leave a task stuck in a running state
             self._finish(task, "failed", f"internal error: {exc}")
+
+    async def _resume_intent(self, task: dict[str, Any]) -> None:
+        """Continue a multi-round intent task after a control-plane restart."""
+        try:
+            await self._intent_loop(task)
+        except PlannerError as exc:
+            self._finish(task, "failed", str(exc))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._finish(task, "failed", f"internal error: {exc}")
+
+    async def _intent_loop(self, task: dict[str, Any]) -> None:
+        """Execute, then re-plan from the results, within hard bounds."""
+        loop = task["planning"]
+        while True:
+            if await self._run_pending_steps(task):
+                return
+            if not loop["needs_followup"]:
+                break
+            reason = self._replan_bound_reason(task)
+            if reason:
+                loop.update(needs_followup=False, stopped=reason)
+                self.db.audit("orchestrator", "plan.followup_stopped",
+                              {"task_id": task["id"], "reason": reason})
+                break
+            # loop["round"] counts completed planning rounds. It only advances once a
+            # round is planned, so a restart during the planner call re-plans the same round.
+            round_no = loop["round"] + 1
+            finished = [s for s in task["steps"] if s["status"] in TERMINAL_STEP_STATES]
+            observations = render_observations(finished)
+            self.db.audit("orchestrator", "plan.followup_requested",
+                          {"task_id": task["id"], "round": round_no,
+                           "observed_steps": [s["id"] for s in finished],
+                           "observation_chars": len(observations)})
+            if not await self._plan_round(task, observations=observations, round_no=round_no):
+                return
+            self.db.save_task(task)
+        self._conclude(task)
+
+    def _replan_bound_reason(self, task: dict[str, Any]) -> str | None:
+        budget = task["budget"]
+        if task["planning"]["round"] >= budget["max_replans"]:
+            return f"task reached its limit of {budget['max_replans']} follow-up planning rounds"
+        if len(task["steps"]) >= budget["max_steps"]:
+            return f"task reached its {budget['max_steps']} step budget"
+        return self._budget_reason(task)
+
+    async def _call_planner(self, task: dict[str, Any], feedback: str | None,
+                            previous_plan: dict[str, Any] | None,
+                            observations: str | None) -> dict[str, Any]:
+        timeout = PLANNER_CALL_TIMEOUT_S
+        started = task.get("execution_started_at")
+        if started is not None:
+            timeout = min(timeout, task["budget"]["max_duration_s"] - (time.time() - started))
+        if timeout <= 0:
+            raise PlannerError(f"task exceeded its {task['budget']['max_duration_s']}s time budget")
+        kwargs: dict[str, Any] = {"observations": observations} if observations else {}
+        try:
+            return await asyncio.wait_for(
+                self.planner.plan(task["intent"], self.registry_view(), feedback, previous_plan,
+                                  **kwargs), timeout)
+        except asyncio.TimeoutError as exc:
+            raise PlannerError(f"planner did not answer within {timeout:.0f}s") from exc
+
+    async def _plan_round(self, task: dict[str, Any], observations: str | None,
+                          round_no: int = 0) -> bool:
+        """Ask for (more) steps and append the validated ones. False if the task finished."""
+        loop = task["planning"]
+        followup = round_no > 0
+        feedback: str | None = None
+        previous_plan: dict[str, Any] | None = None
+        steps: list[dict[str, Any]] = []
+        payload: PlanPayload | None = None
+        for attempt in range(2):  # one bounded repair attempt per round
+            plan = await self._call_planner(task, feedback, previous_plan, observations)
+            self.db.audit("model", "plan.proposed", {"task_id": task["id"], "round": round_no,
+                                                     "attempt": attempt, "plan": plan})
+            payload, errors = self._parse_plan(plan)
+            if not errors:
+                assert payload is not None
+                if payload.clarification and payload.steps:
+                    errors = ["plan cannot contain both clarification and executable steps"]
+                elif payload.clarification:
+                    task["clarification"] = payload.clarification
+                    if not followup:
+                        self._finish(task, "needs_clarification")
+                        return False
+                    loop.update(round=round_no, needs_followup=False)
+                    return True
+                elif not payload.steps:
+                    if not followup:
+                        errors = ["plan has no steps and no clarification"]
+                    else:   # the model says the request is complete
+                        loop.update(round=round_no, needs_followup=False)
+                        return True
+                else:
+                    if followup:
+                        payload, errors = self._namespace_followup(task, payload, round_no)
+                    if not errors:
+                        assert payload is not None
+                        steps, errors = self.validate_plan(payload)
+                    if (followup and not errors
+                            and len(task["steps"]) + len(steps) > task["budget"]["max_steps"]):
+                        errors = [f"plan would exceed the task's {task['budget']['max_steps']} step budget"]
+            if not errors:
+                break
+            previous_plan = plan
+            feedback = "\n".join(f"- {e}" for e in errors)
+            self.db.audit("orchestrator", "plan.rejected", {"task_id": task["id"],
+                                                            "round": round_no, "errors": errors})
+        else:
+            if not followup:
+                self._finish(task, "failed", "plan failed validation: " + (feedback or "unknown error"))
+                return False
+            loop.update(round=round_no, needs_followup=False,
+                        stopped="follow-up plan failed validation: " + (feedback or "unknown error"))
+            return True
+        assert payload is not None
+        for step in steps:
+            step["round"] = round_no
+            if followup:
+                # Chosen after the model read device output: never trusted enough for grants.
+                step["input_taint"] = "tool_output"
+        # New steps and the round counter are saved together, so a restart can never
+        # re-plan a round whose steps were already accepted.
+        task["steps"].extend(steps)
+        loop.update(round=round_no, needs_followup=bool(payload.needs_followup))
+        self.db.save_task(task)
+        return True
+
+    def _namespace_followup(self, task: dict[str, Any], payload: PlanPayload,
+                            round_no: int) -> tuple[PlanPayload | None, list[str]]:
+        """Give follow-up steps fresh ids and resolve references to earlier steps.
+
+        A dependency on an earlier step is only allowed if that step succeeded; it is then
+        already satisfied and dropped. Unknown references are left for validation to reject.
+        """
+        mapping = {s.id: f"r{round_no}s{i + 1}" for i, s in enumerate(payload.steps)}
+        earlier = {s["id"]: s for s in task["steps"]}
+        errors: list[str] = []
+        raw = payload.model_dump()
+        for step in raw["steps"]:
+            deps: list[str] = []
+            for dep in step["depends_on"]:
+                if dep in mapping:
+                    deps.append(mapping[dep])
+                elif dep in earlier:
+                    if earlier[dep]["status"] != "succeeded":
+                        errors.append(f"step {step['id']}: depends on earlier step '{dep}', "
+                                      "which did not succeed")
+                else:
+                    deps.append(dep)
+            step["depends_on"] = deps
+            step["id"] = mapping[step["id"]]
+        if errors:
+            return None, errors
+        return PlanPayload.model_validate(raw), []
 
     async def _run_direct(self, task: dict[str, Any], device: str, capability: str, args: dict[str, Any]) -> None:
         try:
@@ -647,6 +785,15 @@ class Orchestrator:
         self.db.save_task(task)
 
     async def _execute(self, task: dict[str, Any]) -> None:
+        if task.get("kind") == "intent" and task.get("planning"):
+            await self._resume_intent(task)
+            return
+        if await self._run_pending_steps(task):
+            return
+        self._conclude(task)
+
+    async def _run_pending_steps(self, task: dict[str, Any]) -> bool:
+        """Run every step that is not yet terminal. True if the task stopped (cancel/shutdown)."""
         task["status"] = "running"
         if not task.get("execution_started_at"):
             task["execution_started_at"] = time.time()
@@ -656,7 +803,7 @@ class Orchestrator:
         by_id = {s["id"]: s for s in task["steps"]}
         for step in self._topological(task["steps"]) or []:
             if self._shutting_down:
-                return
+                return True
             current = self.db.get_task(task["id"])
             if current and (current.get("cancel_requested") or task["id"] in self._cancel_requested):
                 task["cancel_requested"] = True
@@ -670,7 +817,7 @@ class Orchestrator:
                 self.db.save_task(task)
                 self.db.audit("orchestrator", "task.finished",
                               {"task_id": task["id"], "status": "cancelled"})
-                return
+                return True
             if step["status"] in TERMINAL_STEP_STATES:
                 continue
             if step["status"] == "reconciling":
@@ -694,20 +841,25 @@ class Orchestrator:
             self.db.save_task(task)
             await self._run_step(task, step)
             self.db.save_task(task)
-        if task.get("cancel_requested"):
-            return
+        return bool(task.get("cancel_requested")) or self._shutting_down
+
+    def _conclude(self, task: dict[str, Any]) -> None:
         if task.get("budget_exceeded"):
             self._finish(task, "budget_exceeded", task["budget_exceeded"])
             return
         statuses = [s["status"] for s in task["steps"]]
-        if statuses and all(s == "succeeded" for s in statuses):
+        stopped = (task.get("planning") or {}).get("stopped")
+        if statuses and all(s == "succeeded" for s in statuses) and stopped:
+            # Every executed step worked, but the planner could not finish the request.
+            self._finish(task, "partial", stopped)
+        elif statuses and all(s == "succeeded" for s in statuses):
             self._finish(task, "completed")
         elif any(s == "succeeded" for s in statuses):
-            self._finish(task, "partial")
+            self._finish(task, "partial", stopped)
         elif any(s == "cancelled" for s in statuses):
             self._finish(task, "cancelled", "cancelled by operator")
         else:
-            self._finish(task, "failed", "no step succeeded")
+            self._finish(task, "failed", "no step succeeded" + (f"; {stopped}" if stopped else ""))
 
     async def _run_step(self, task: dict[str, Any], step: dict[str, Any]) -> None:
         target_type = step.get("target_type", "device")
@@ -730,6 +882,8 @@ class Orchestrator:
             target_id = dev["id"]
             host_device_id = dev["id"]
         source_taint = task.get("source_taint", "owner")
+        if step.get("input_taint") == "tool_output":
+            source_taint = "tool_output"   # step was chosen after reading device output
         step["source_taint"] = source_taint
         # A step resumed after a restart already used its grant once; do not spend it again.
         decision, grant_id = self._authorize(
