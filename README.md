@@ -21,7 +21,8 @@ Planning documents are in [`docs/`](docs/).
 | LLM planner (Ollama, Qwen3-8B) | `server/planner.py` | working; benchmarked (see below) |
 | Planner benchmark (`syrus bench run` / `compare`) | `src/syrus/bench` | working |
 | WireGuard overlay (keys, IP allocation, peer add/remove, roaming) | `common/wireguard.py`, `server/overlay.py` | working; tested with a mock adapter, **not yet on a live tunnel** |
-| Standby failover, full QLoRA→GGUF pipeline | | not done yet |
+| Standby failover (encrypted snapshot, verified import, promotion, epoch fencing) | `server/failover.py` | working |
+| Full QLoRA→GGUF pipeline | `training/` | not done yet |
 
 ## Security model
 
@@ -100,6 +101,14 @@ readable key behind. `.gitignore` excludes keys, certificates, tokens and SQLite
   size-capped JSON inside random-boundary `UNTRUSTED_TOOL_OUTPUT` markers. Every follow-up step is re-validated
   (schema, live registry, policy), carries `tool_output` taint so it can never use a consent grant, and is bounded
   by `max_replans` (default 3), `max_steps` and the task time budget. Steps within a task run sequentially.
+- Failover is manual, single-active. `syrus failover export --out f.syrus` writes an encrypted (scrypt +
+  AES-256-GCM), signed snapshot including keys; `syrus failover import f.syrus` on the standby verifies the
+  manifest signature, file hashes and audit chain, and starts read-only. When the primary is down, run
+  `syrus failover promote` (epoch +1) and restart `syrus serve`; agents with `syrus agent add-standby <url>`
+  switch over by themselves. Devices remember the highest signed epoch and refuse sessions and jobs from an
+  older one, so a returning old primary is fenced. Limitation: a device that has not yet reached the promoted
+  node would still accept the old primary until it does, so demote or stop the old primary
+  (`syrus failover demote`) when it comes back. There is no automatic election, by design.
 - Planner quality (qwen3:8b, 42 cases × 2 runs, RTX 5050 8 GB, `docs/benchmarks/baseline_qwen3-8b.md`):
   100% valid JSON, 79.8% correct behaviour, 70% correct capability and target, 15.2% unnecessary clarification
   questions, 50% correct `needs_followup`, p50 latency 6.3 s. It proposed 9 unsafe steps; every one was stopped by

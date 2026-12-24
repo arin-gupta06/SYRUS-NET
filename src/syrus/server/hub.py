@@ -17,6 +17,7 @@ from ..common.capabilities import CATALOG
 from .db import Database
 
 HELLO_PURPOSE = "syrus-agent-hello"
+EPOCH_PURPOSE = "syrus-epoch"
 JOB_TTL_S = 120
 MAX_RESULT_BYTES = 512 * 1024
 
@@ -57,10 +58,15 @@ def sanitize_capabilities(raw: Any) -> list[dict[str, Any]]:
 
 class Hub:
     def __init__(self, db: Database, control_key: ed25519.Ed25519PrivateKey, world: Any = None,
-                 session_guard: Callable[[str, dict[str, Any], str | None], str | None] | None = None):
+                 session_guard: Callable[[str, dict[str, Any], str | None], str | None] | None = None,
+                 epoch: int = 1, active: bool = True):
         self.db = db
         self.key = control_key
         self.world = world
+        # Failover fencing: every challenge and job carries the signed epoch. A standby
+        # (active=False) refuses sessions and never dispatches.
+        self.epoch = epoch
+        self.active = active
         # Extra network-level check after authentication (WireGuard overlay binding).
         self.session_guard = session_guard
         self.conns: dict[str, Connection] = {}
@@ -96,6 +102,8 @@ class Hub:
     async def _dispatch(self, conns: dict[str, Connection], target_type: str, target_id: str,
                         capability: str, args: dict[str, Any], timeout: float,
                         context: dict[str, Any] | None) -> dict[str, Any]:
+        if not self.active:
+            return {"ok": False, "error": "this control plane is a standby and does not dispatch"}
         conn = conns.get(target_id)
         if conn is None:
             return {"ok": False, "error": f"{target_type} offline"}
@@ -103,7 +111,7 @@ class Hub:
         job_id = "job_" + uuid.uuid4().hex[:12]
         job = {"job_id": job_id, "target_type": target_type, "target_id": target_id,
                f"{target_type}_id": target_id, "capability": capability, "args": args,
-               "issued_at": now, "expires_at": now + JOB_TTL_S}
+               "issued_at": now, "expires_at": now + JOB_TTL_S, "epoch": self.epoch}
         if target_type == "agent":
             agent = self.db.get_agent(target_id)
             job["device_id"] = agent["host_device_id"] if agent else ""
@@ -208,8 +216,16 @@ class Hub:
         record: dict[str, Any] | None = None
         conns = self.conns if target_type == "device" else self.agent_conns
         try:
+            if not self.active:
+                await ws.send_json({"type": "error", "error": "standby control plane",
+                                    "epoch": self.epoch})
+                await ws.close(code=4503)
+                return
             nonce = secrets.token_urlsafe(32)
-            await ws.send_json({"type": "challenge", "nonce": nonce})
+            epoch_sig = crypto.sign(self.key, {"purpose": EPOCH_PURPOSE, "epoch": self.epoch,
+                                               "nonce": nonce})
+            await ws.send_json({"type": "challenge", "nonce": nonce, "epoch": self.epoch,
+                                "epoch_sig": epoch_sig})
             hello = await asyncio.wait_for(ws.receive_json(), 10)
             target_id = str(hello.get(f"{target_type}_id", ""))
             record = (self.db.get_device(target_id) if target_type == "device"

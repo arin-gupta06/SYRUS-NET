@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import platform
 import ssl
 import time
@@ -26,6 +27,12 @@ log = logging.getLogger("syrus.agent")
 HELLO_PURPOSE = "syrus-agent-hello"
 ENROLL_PURPOSE = "syrus-enroll"
 JOB_STATUS_PURPOSE = "syrus-job-status"
+EPOCH_PURPOSE = "syrus-epoch"
+EPOCH_FILE = "epoch.json"
+
+
+class StaleControlPlane(ConnectionError):
+    """The control plane's epoch is older than one this device already followed."""
 HEARTBEAT_S = 10
 DEFAULT_COMMANDS = {"hostname": ["hostname"], "whoami": ["whoami"]}
 AGENT_KEY_FILE = "agent_ed25519.pem"
@@ -161,12 +168,15 @@ class Agent:
                 roam_task.cancel()
 
     async def _run_sessions(self) -> None:
-        server = validate_server_url(self.cfg["server"])
+        # The primary first, then any standby control planes (same CA, same control key).
+        servers = [validate_server_url(s) for s in
+                   dict.fromkeys([self.cfg["server"], *self.cfg.get("standby_servers", [])])]
         ssl_ctx = ssl.create_default_context(cafile=str(self.dir / "ca.pem"))
-        url = websocket_url(server)
+        index = 0
         delay = 1.0
         while not self._stop.is_set():
             self._session_ready = False
+            url = websocket_url(servers[index])
             try:
                 async with websockets.connect(url, ssl=ssl_ctx if url.startswith("wss") else None,
                                               max_size=2**24) as ws:
@@ -174,9 +184,11 @@ class Agent:
             except InsecureEndpoint:
                 raise
             except Exception as exc:
-                log.warning("connection lost: %s", exc)
+                log.warning("connection to %s lost: %s", servers[index], exc)
             if self._session_ready:
                 delay = 1.0  # an authenticated session existed; reconnect promptly
+            else:
+                index = (index + 1) % len(servers)   # unreachable, standby or stale: try the next
             if self._stop.is_set():
                 break
             log.info("reconnecting in %.0fs", delay)
@@ -189,7 +201,8 @@ class Agent:
     async def _session(self, ws) -> None:
         msg = json.loads(await asyncio.wait_for(ws.recv(), 10))
         if msg.get("type") != "challenge":
-            raise ConnectionError("expected challenge")
+            raise ConnectionError(f"expected challenge, got: {msg.get('error', msg.get('type'))}")
+        self._check_session_epoch(msg)
         proof = crypto.sign(self.key, {"purpose": HELLO_PURPOSE, "nonce": msg["nonce"], "device_id": self.device_id})
         await ws.send(json.dumps({"type": "hello", "device_id": self.device_id, "signature": proof,
                                   "capabilities": self.host.capabilities()}))
@@ -234,6 +247,36 @@ class Agent:
             await ws.send(json.dumps({"type": "heartbeat", "telemetry": tel}))
             await asyncio.sleep(HEARTBEAT_S)
 
+    # --------------------------------------------------------------- epochs
+    @property
+    def known_epoch(self) -> int:
+        try:
+            value = json.loads((self.dir / EPOCH_FILE).read_text()).get("epoch", 0)
+            return value if isinstance(value, int) and not isinstance(value, bool) else 0
+        except (OSError, ValueError):
+            return 0
+
+    def _remember_epoch(self, epoch: int) -> None:
+        if epoch > self.known_epoch:
+            tmp = self.dir / (EPOCH_FILE + ".tmp")
+            tmp.write_text(json.dumps({"epoch": epoch, "seen_at": time.time()}))
+            os.replace(tmp, self.dir / EPOCH_FILE)
+            log.info("control plane epoch is now %d", epoch)
+
+    def _check_session_epoch(self, challenge: dict[str, Any]) -> None:
+        """Refuse a control plane older than one we have already followed (fencing)."""
+        epoch = challenge.get("epoch", 1)
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 1:
+            raise ConnectionError("control plane sent an invalid epoch")
+        if "epoch_sig" in challenge or epoch != 1:
+            statement = {"purpose": EPOCH_PURPOSE, "epoch": epoch, "nonce": challenge.get("nonce")}
+            if not crypto.verify(self.control_pub, statement, str(challenge.get("epoch_sig", ""))):
+                raise ConnectionError("control plane epoch signature is invalid")
+        if epoch < self.known_epoch:
+            raise StaleControlPlane(f"control plane epoch {epoch} is older than {self.known_epoch}; "
+                                    "it has been superseded by a promoted standby")
+        self._remember_epoch(epoch)
+
     # ----------------------------------------------------------------- jobs
     def _check_job(self, m: dict[str, Any]) -> dict[str, Any]:
         job = m.get("job")
@@ -246,9 +289,13 @@ class Agent:
             raise HostError("job expired")
         if not isinstance(job.get("job_id"), str) or not job["job_id"]:
             raise HostError("job has no valid id")
+        epoch = job.get("epoch", 1)
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < self.known_epoch:
+            raise HostError("job comes from a superseded control plane (stale epoch)")
         self._check_authorization(job, now)
         if not self.replay.check_and_add(job["job_id"], float(job["expires_at"]), now):
             raise HostError("job replay rejected or replay state unavailable")
+        self._remember_epoch(epoch)   # signed by the control key, so a newer epoch is authoritative
         return job
 
     def _check_authorization(self, job: dict[str, Any], now: float) -> None:

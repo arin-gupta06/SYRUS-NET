@@ -49,9 +49,16 @@ def save_private_key(key: ed25519.Ed25519PrivateKey, path: Path) -> None:
 
 
 def load_private_key(path: Path) -> ed25519.Ed25519PrivateKey:
-    key = serialization.load_pem_private_key(path.read_bytes(), password=None)
+    try:
+        return load_private_key_bytes(path.read_bytes())
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
+def load_private_key_bytes(data: bytes) -> ed25519.Ed25519PrivateKey:
+    key = serialization.load_pem_private_key(data, password=None)
     if not isinstance(key, ed25519.Ed25519PrivateKey):
-        raise ValueError(f"{path} is not an Ed25519 key")
+        raise ValueError("not an Ed25519 key")
     return key
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import crypto
@@ -132,8 +133,10 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     world = WorldModel(db)
     policy = PolicyEngine.load(data_dir / "policy.yaml")
     overlay = Overlay.load(data_dir, db, overlay_adapter)
+    role, epoch = str(cfg.get("role", "primary")), int(cfg.get("epoch", 1))
     hub = Hub(db, control_key, world=world,
-              session_guard=overlay.session_violation if overlay else None)
+              session_guard=overlay.session_violation if overlay else None,
+              epoch=epoch, active=role == "primary")
     model_broker: ModelBroker | None = None
     if planner is None:
         registry_name = cfg.get("model_registry", "models.json")
@@ -159,9 +162,11 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
                 await model_broker.refresh()
             except Exception as exc:
                 db.audit("model-router", "refresh_failed", {"error": str(exc)[:300]})
-        recovered = await orch.recover()
+        # A standby keeps restored tasks and approvals untouched until it is promoted.
+        recovered = await orch.recover() if hub.active else []
         db.audit("server", "server.started", {"recovered_tasks": recovered,
-                                               "data_protected": data_protected})
+                                               "data_protected": data_protected,
+                                               "role": role, "epoch": epoch})
         world.record_event("server.started", "system:control", {"recovered_tasks": recovered},
                            source="system", sensitivity="internal")
         yield
@@ -172,6 +177,21 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     app = FastAPI(title="SYRUS-NET control plane", version="0.1.0", lifespan=lifespan)
     app.state.db, app.state.hub, app.state.orch = db, hub, orch
     app.state.world = world
+
+    @app.middleware("http")
+    async def standby_is_read_only(request: Request, call_next):
+        # On a standby only reads and dashboard sign-in/out are allowed, so its copy of
+        # the state cannot diverge from the primary's before promotion.
+        if (not hub.active and request.method in ("POST", "PUT", "PATCH", "DELETE")
+                and request.url.path not in ("/v1/session", "/v1/session/logout")):
+            return JSONResponse({"detail": "this control plane is a standby; promote it first "
+                                           "(syrus failover promote)", "role": role, "epoch": epoch},
+                                status_code=503)
+        return await call_next(request)
+
+    @app.get("/v1/control")
+    async def control_status():
+        return {"role": role, "epoch": epoch, "control_public_key": control_pub}
 
     def admin(request: Request, authorization: str | None = Header(default=None)) -> None:
         supplied = (authorization or "").removeprefix("Bearer ").strip()

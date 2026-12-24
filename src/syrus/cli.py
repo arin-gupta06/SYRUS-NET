@@ -203,11 +203,66 @@ def cmd_agent(args: argparse.Namespace) -> int:
             print("Import it into WireGuard (or run: wireguard /installtunnelservice <file> as admin).")
             print(f"The agent will connect to {cfg['server']}")
         return 0
+    if args.agent_cmd == "add-standby":
+        try:
+            url = validate_server_url(args.url)
+        except InsecureEndpoint as exc:
+            sys.exit(str(exc))
+        cfg_path = agent_dir / "agent.json"
+        cfg = json.loads(cfg_path.read_text())
+        cfg["standby_servers"] = list(dict.fromkeys([*cfg.get("standby_servers", []), url]))
+        cfg_path.write_text(json.dumps(cfg, indent=2))
+        print(f"Standby control planes: {cfg['standby_servers']}")
+        return 0
     agent = Agent(agent_dir)
     try:
         asyncio.run(agent.run_forever())
     except KeyboardInterrupt:
         pass
+    return 0
+
+
+def _passphrase(confirm: bool) -> str:
+    env = os.environ.get("SYRUS_SNAPSHOT_PASSPHRASE")
+    if env:
+        return env
+    import getpass
+    first = getpass.getpass("Snapshot passphrase: ")
+    if confirm and getpass.getpass("Repeat passphrase: ") != first:
+        sys.exit("passphrases do not match")
+    return first
+
+
+def cmd_failover(args: argparse.Namespace) -> int:
+    from .server import failover
+
+    data = Path(args.data_dir)
+    try:
+        if args.failover_cmd == "export":
+            info = failover.export_snapshot(data, Path(args.out), _passphrase(confirm=True))
+            print(f"Snapshot written to {info['file']} (epoch {info['epoch']}, audit head "
+                  f"{info['audit_head']['seq']}, {info['counts']})")
+            print("It contains private keys. Move it only over a channel you trust, then delete it.")
+        elif args.failover_cmd == "import":
+            info = failover.import_snapshot(Path(args.snapshot), data, _passphrase(confirm=False),
+                                            args.host, args.port)
+            print(f"Standby restored in {info['data_dir']} (epoch {info['epoch']}, from "
+                  f"{info['source_host']}, {info['counts']})")
+            print(f"Certificate covers: {', '.join(info['hosts'])}")
+            print("Start it with `syrus serve`; it stays read-only until `syrus failover promote`.")
+        elif args.failover_cmd == "promote":
+            info = failover.promote(data)
+            print(f"Now primary at epoch {info['epoch']}. Restart `syrus serve` on this node.")
+            print("Devices that reach this node will refuse jobs from the old primary.")
+        elif args.failover_cmd == "demote":
+            info = failover.demote(data)
+            print(f"Now standby at epoch {info['epoch']}. Restart `syrus serve` to apply.")
+        else:
+            cfg = json.loads((data / "config.json").read_text())
+            role, epoch = failover.role_and_epoch(cfg)
+            print(json.dumps({"role": role, "epoch": epoch}))
+    except failover.SnapshotError as exc:
+        sys.exit(str(exc))
     return 0
 
 
@@ -300,6 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--keep-direct-url", action="store_true",
                    help="with --overlay, keep using --server instead of the overlay address")
     asub.add_parser("run")
+    e = asub.add_parser("add-standby", help="also try this standby control-plane URL when the primary is down")
+    e.add_argument("url")
     s.set_defaults(fn=cmd_agent)
 
     s = sub.add_parser("ctl", help="admin client")
@@ -366,6 +423,23 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--limit", type=int, default=40)
     csub.add_parser("verify", help="verify the audit log hash chain")
     s.set_defaults(fn=cmd_ctl)
+
+    s = sub.add_parser("failover", help="snapshot, standby import, promote and demote")
+    fsub = s.add_subparsers(dest="failover_cmd", required=True)
+    r = fsub.add_parser("export", help="write an encrypted, signed snapshot of this control plane")
+    r.add_argument("--data-dir", default=str(default_data_dir()))
+    r.add_argument("--out", required=True)
+    r = fsub.add_parser("import", help="restore a snapshot on another machine as a standby")
+    r.add_argument("snapshot")
+    r.add_argument("--data-dir", default=str(default_data_dir()))
+    r.add_argument("--host", action="append", default=[], help="extra DNS name or IP for this standby")
+    r.add_argument("--port", type=int)
+    for verb, text in (("promote", "make this node the active control plane (new epoch)"),
+                       ("demote", "stop acting as the control plane"),
+                       ("status", "show role and epoch")):
+        r = fsub.add_parser(verb, help=text)
+        r.add_argument("--data-dir", default=str(default_data_dir()))
+    s.set_defaults(fn=cmd_failover)
 
     s = sub.add_parser("overlay", help="WireGuard overlay setup on the control-plane host")
     osub = s.add_subparsers(dest="overlay_cmd", required=True)
