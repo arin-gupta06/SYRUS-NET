@@ -14,7 +14,7 @@ import httpx
 import psutil
 import websockets
 
-from ..common import crypto
+from ..common import crypto, wireguard
 from ..common.capabilities import CATALOG
 from ..common.security import secure_path
 from ..common.net import InsecureEndpoint, validate_server_url, websocket_url
@@ -40,7 +40,10 @@ class EnrollmentError(RuntimeError):
 
 
 def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
-           roots: list[str] | None = None, commands: dict[str, list[str]] | None = None) -> dict[str, Any]:
+           roots: list[str] | None = None, commands: dict[str, list[str]] | None = None,
+           overlay: bool = False, use_overlay_url: bool = True) -> dict[str, Any]:
+    """Enroll this device. With ``overlay=True`` a WireGuard key is created and registered,
+    and a client tunnel config is written next to the agent's key (owner-only)."""
     agent_dir = Path(agent_dir)
     if (agent_dir / "agent.json").exists():
         raise EnrollmentError(f"{agent_dir} already holds an enrolled agent")
@@ -51,9 +54,15 @@ def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
     key = crypto.generate_identity()
     pub = crypto.public_b64(key)
     adapter = HostAdapter(roots, commands)
+    proof_body: dict[str, Any] = {"purpose": ENROLL_PURPOSE, "name": name, "public_key": pub}
+    wg_private = wg_public = None
+    if overlay:
+        wg_private, wg_public = wireguard.generate_keypair()
+        proof_body["wg_public_key"] = wg_public
     body = {"token": token, "name": name, "os": platform.platform(), "public_key": pub,
-            "proof": crypto.sign(key, {"purpose": ENROLL_PURPOSE, "name": name, "public_key": pub}),
-            "capabilities": adapter.capabilities()}
+            "proof": crypto.sign(key, proof_body), "capabilities": adapter.capabilities()}
+    if wg_public:
+        body["wg_public_key"] = wg_public
     try:
         server = validate_server_url(server)
         r = httpx.post(f"{server}/v1/enroll", json=body, verify=str(ca_path), timeout=15)
@@ -74,6 +83,17 @@ def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
     crypto.save_private_key(key, agent_dir / AGENT_KEY_FILE)
     cfg = {"server": server, "device_id": resp["device_id"], "name": name,
            "control_public_key": resp["control_public_key"], "roots": roots, "commands": commands}
+    bundle = resp.get("overlay")
+    if overlay:
+        if not isinstance(bundle, dict):
+            raise EnrollmentError("control plane did not return overlay settings")
+        conf = agent_dir / f"{bundle['interface']}.conf"
+        wireguard.write_config(conf, wireguard.render_client_config(
+            wg_private, bundle["address"], bundle["network"], bundle["server_public_key"],
+            bundle["endpoints"][0], bundle["keepalive_s"]))
+        cfg["overlay"] = {**bundle, "config_file": str(conf), "direct_server": server}
+        if use_overlay_url:
+            cfg["server"] = validate_server_url(bundle["server_url"])
     (agent_dir / "agent.json").write_text(json.dumps(cfg, indent=2))
     secure_path(agent_dir)
     return cfg
@@ -104,7 +124,43 @@ class Agent:
         self._stop.set()
 
     # ------------------------------------------------------------------ run
+    def overlay_roamer(self, adapter: wireguard.WireGuardAdapter | None = None
+                       ) -> wireguard.EndpointRoamer | None:
+        """Endpoint roaming for the overlay tunnel, if this agent uses one and wg is usable."""
+        ov = self.cfg.get("overlay")
+        if not ov:
+            return None
+        adapter = adapter or wireguard.default_adapter()
+        diag = adapter.diagnose(ov["interface"])
+        if not diag.available:
+            log.warning("overlay configured but not active: %s", diag.detail)
+            return None
+        return wireguard.EndpointRoamer(adapter, ov["interface"], ov["server_public_key"],
+                                        ov["endpoints"])
+
+    async def _roam(self, roamer: wireguard.EndpointRoamer, interval_s: float = 30.0) -> None:
+        while not self._stop.is_set():
+            try:
+                switched = roamer.check()
+                if switched:
+                    log.info("overlay handshake stale; switched endpoint to %s", switched)
+            except (wireguard.OverlayError, OSError) as exc:
+                log.warning("overlay endpoint check failed: %s", exc)
+            try:
+                await asyncio.wait_for(self._stop.wait(), interval_s)
+            except asyncio.TimeoutError:
+                pass
+
     async def run_forever(self) -> None:
+        roamer = self.overlay_roamer()
+        roam_task = asyncio.create_task(self._roam(roamer)) if roamer else None
+        try:
+            await self._run_sessions()
+        finally:
+            if roam_task:
+                roam_task.cancel()
+
+    async def _run_sessions(self) -> None:
         server = validate_server_url(self.cfg["server"])
         ssl_ctx = ssl.create_default_context(cafile=str(self.dir / "ca.pem"))
         url = websocket_url(server)

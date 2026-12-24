@@ -79,6 +79,9 @@ CREATE TABLE IF NOT EXISTS jobs(
   status TEXT NOT NULL, result TEXT,
   issued_at REAL NOT NULL, expires_at REAL NOT NULL, finished_at REAL);
 CREATE INDEX IF NOT EXISTS idx_jobs_idem ON jobs(idempotency_key);
+CREATE TABLE IF NOT EXISTS overlay_peers(
+  device_id TEXT PRIMARY KEY, public_key TEXT UNIQUE NOT NULL, address TEXT UNIQUE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL, revoked_at REAL);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 """
 
@@ -435,6 +438,25 @@ class Database:
                           (status, limit)) if status else
                 self._all("SELECT * FROM jobs ORDER BY issued_at DESC LIMIT ?", (limit,)))
         return [self._job(r) for r in rows]  # type: ignore[misc]
+
+    # --------------------------------------------------------- overlay peers
+    def add_overlay_peer(self, device_id: str, public_key: str, address: str) -> None:
+        self._exec("INSERT INTO overlay_peers(device_id,public_key,address,status,created_at) "
+                   "VALUES(?,?,?,'active',?)", (device_id, public_key, address, time.time()))
+
+    def get_overlay_peer(self, device_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM overlay_peers WHERE device_id=?", (device_id,))
+
+    def find_overlay_peer_by_key(self, public_key: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM overlay_peers WHERE public_key=?", (public_key,))
+
+    def list_overlay_peers(self, include_revoked: bool = True) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM overlay_peers" + ("" if include_revoked else " WHERE status='active'")
+        return self._all(sql + " ORDER BY created_at")
+
+    def revoke_overlay_peer(self, device_id: str) -> bool:
+        return self._exec("UPDATE overlay_peers SET status='revoked', revoked_at=? "
+                          "WHERE device_id=? AND status='active'", (time.time(), device_id)) > 0
 
     # ---------------------------------------------------------- consent grants
     def create_consent_grant(self, subject_type: str, subject_id: str, capability: str,

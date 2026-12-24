@@ -18,7 +18,9 @@ from .consent import ConstraintError, validate_constraints
 from .db import Database
 from .hub import Hub, sanitize_capabilities
 from .models import HttpOllamaClient, ModelBroker, ModelRegistry
+from ..common.wireguard import OverlayError, WireGuardAdapter, validate_public_key
 from .orchestrator import Orchestrator, PlannerLike
+from .overlay import Overlay
 from .planner import Planner
 from .policy import PolicyEngine
 from .ui import SESSION_COOKIE, add_ui, lookup_session
@@ -36,6 +38,8 @@ class EnrollRequest(BaseModel):
     public_key: str = Field(max_length=100)
     proof: str = Field(max_length=200)
     capabilities: list[dict[str, Any]] = []
+    # Optional WireGuard public key; when present it is covered by the proof signature.
+    wg_public_key: str | None = Field(default=None, max_length=60)
 
 
 class TokenRequest(BaseModel):
@@ -114,7 +118,8 @@ def hash_token(token: str) -> str:
     return crypto.sha256_hex(token.encode())
 
 
-def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_timeout_s: float = 300.0) -> FastAPI:
+def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_timeout_s: float = 300.0,
+               overlay_adapter: WireGuardAdapter | None = None) -> FastAPI:
     data_dir = Path(data_dir)
     cfg = json.loads((data_dir / "config.json").read_text())
     admin_token = (data_dir / "admin_token").read_text().strip()
@@ -126,7 +131,9 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
                   audit_signer=lambda payload: crypto.sign(control_key, payload))
     world = WorldModel(db)
     policy = PolicyEngine.load(data_dir / "policy.yaml")
-    hub = Hub(db, control_key, world=world)
+    overlay = Overlay.load(data_dir, db, overlay_adapter)
+    hub = Hub(db, control_key, world=world,
+              session_guard=overlay.session_violation if overlay else None)
     model_broker: ModelBroker | None = None
     if planner is None:
         registry_name = cfg.get("model_registry", "models.json")
@@ -182,9 +189,22 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     # ------------------------------------------------------------ device-facing
     @app.post("/v1/enroll")
     async def enroll(req: EnrollRequest):
-        if not crypto.verify(req.public_key, {"purpose": ENROLL_PURPOSE, "name": req.name,
-                                              "public_key": req.public_key}, req.proof):
+        proof_body = {"purpose": ENROLL_PURPOSE, "name": req.name, "public_key": req.public_key}
+        if req.wg_public_key is not None:
+            proof_body["wg_public_key"] = req.wg_public_key
+        if not crypto.verify(req.public_key, proof_body, req.proof):
             raise HTTPException(400, "proof of key possession failed")
+        if req.wg_public_key is not None:
+            if overlay is None:
+                raise HTTPException(400, "this control plane has no WireGuard overlay configured")
+            try:
+                validate_public_key(req.wg_public_key)
+            except OverlayError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            if db.find_overlay_peer_by_key(req.wg_public_key) or req.wg_public_key == overlay.public_key:
+                raise HTTPException(409, "this WireGuard key is already registered")
+        elif overlay is not None and overlay.cfg.get("require_overlay"):
+            raise HTTPException(400, "this control plane requires a WireGuard key at enrollment")
         if db.find_device(req.name):
             raise HTTPException(409, "a device with that name already exists")
         tags = db.consume_token(hash_token(req.token))
@@ -194,7 +214,10 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         dev = db.add_device(req.name, req.os, req.public_key, tags, sanitize_capabilities(req.capabilities))
         db.audit("server", "device.enrolled", {"device_id": dev["id"], "name": dev["name"], "tags": tags,
                                                "fingerprint": crypto.fingerprint(req.public_key)})
-        return {"device_id": dev["id"], "tags": tags, "control_public_key": control_pub}
+        resp: dict[str, Any] = {"device_id": dev["id"], "tags": tags, "control_public_key": control_pub}
+        if req.wg_public_key is not None and overlay is not None:
+            resp["overlay"] = overlay.add_peer(dev, req.wg_public_key)
+        return resp
 
     @app.websocket("/v1/agent/ws")
     async def agent_ws(ws: WebSocket):
@@ -280,6 +303,8 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
             raise HTTPException(404, "no such device")
         changed = db.revoke_device(dev["id"])
         await hub.disconnect(dev["id"], "device revoked")
+        if overlay is not None:
+            overlay.remove_peer(dev["id"])
         for agent in db.list_agents():
             if agent["host_device_id"] == dev["id"] and agent["status"] == "active":
                 await hub.disconnect_agent(agent["id"], "host device revoked")
@@ -287,6 +312,20 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
                                                          "reason": "host device revoked"})
         db.audit("user", "device.revoked", {"device_id": dev["id"], "name": dev["name"]})
         return {"revoked": True, "was_active": changed}
+
+    @app.get("/v1/overlay", dependencies=[Depends(admin)])
+    async def overlay_status():
+        if overlay is None:
+            return {"configured": False}
+        return {"configured": True, **overlay.status()}
+
+    @app.post("/v1/overlay/sync", dependencies=[Depends(admin)])
+    async def overlay_sync():
+        if overlay is None:
+            raise HTTPException(400, "no WireGuard overlay configured")
+        result = overlay.sync()
+        db.audit("user", "overlay.synced", {"applied": result.applied, "detail": result.detail})
+        return vars(result)
 
     @app.get("/v1/capabilities", dependencies=[Depends(admin)])
     async def capabilities():

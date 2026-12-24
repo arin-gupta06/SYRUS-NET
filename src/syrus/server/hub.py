@@ -7,7 +7,7 @@ import secrets
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 from fastapi import WebSocket, WebSocketDisconnect
@@ -56,10 +56,13 @@ def sanitize_capabilities(raw: Any) -> list[dict[str, Any]]:
 
 
 class Hub:
-    def __init__(self, db: Database, control_key: ed25519.Ed25519PrivateKey, world: Any = None):
+    def __init__(self, db: Database, control_key: ed25519.Ed25519PrivateKey, world: Any = None,
+                 session_guard: Callable[[str, dict[str, Any], str | None], str | None] | None = None):
         self.db = db
         self.key = control_key
         self.world = world
+        # Extra network-level check after authentication (WireGuard overlay binding).
+        self.session_guard = session_guard
         self.conns: dict[str, Connection] = {}
         self.agent_conns: dict[str, Connection] = {}
 
@@ -230,6 +233,17 @@ class Hub:
                 await ws.close(code=4401)
                 return
             assert record is not None
+            if self.session_guard is not None:
+                client_host = ws.client.host if ws.client else None
+                violation = self.session_guard(target_type, record, client_host)
+                if violation:
+                    self.db.audit("hub", f"{target_type}.overlay_rejected",
+                                  {f"{target_type}_id": record["id"], "client": client_host,
+                                   "reason": violation})
+                    await ws.send_json({"type": "error", "error": "session must use the overlay"})
+                    await ws.close(code=4403)
+                    record = None
+                    return
             tid = record["id"]
             if tid in conns:
                 await self._disconnect(conns, tid, "replaced by a newer session")

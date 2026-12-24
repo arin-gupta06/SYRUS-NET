@@ -94,6 +94,10 @@ def cmd_ctl(args: argparse.Namespace) -> int:
             caps = ",".join(x["name"] for x in d["capabilities"])
             print(f"{d['name']:<20} {d['id']}  {'ONLINE ' if d['online'] else 'offline'} {d['status']:<8} "
                   f"fp={d['fingerprint'][:12]} tags={d['tags']} caps={caps}")
+    elif a == "overlay":
+        _print(c.call("GET", "/v1/overlay"))
+    elif a == "overlay-sync":
+        _print(c.call("POST", "/v1/overlay/sync"))
     elif a == "agents":
         for d in c.call("GET", "/v1/agents"):
             caps = ",".join(x["name"] for x in d["capabilities"])
@@ -187,17 +191,43 @@ def cmd_agent(args: argparse.Namespace) -> int:
     agent_dir = Path(args.agent_dir)
     if args.agent_cmd == "enroll":
         try:
-            cfg = enroll(args.server, Path(args.ca), args.token, args.name, agent_dir, args.root or None)
+            cfg = enroll(args.server, Path(args.ca), args.token, args.name, agent_dir, args.root or None,
+                         overlay=args.overlay, use_overlay_url=not args.keep_direct_url)
         except EnrollmentError as exc:
             sys.exit(str(exc))
         print(f"Enrolled as {cfg['name']} ({cfg['device_id']}). Allowed roots: {cfg['roots']}")
         print(f"Allowed commands: {sorted(cfg['commands'])}  (edit {agent_dir / 'agent.json'} to change)")
+        if cfg.get("overlay"):
+            ov = cfg["overlay"]
+            print(f"Overlay address {ov['address']}. Tunnel config: {ov['config_file']}")
+            print("Import it into WireGuard (or run: wireguard /installtunnelservice <file> as admin).")
+            print(f"The agent will connect to {cfg['server']}")
         return 0
     agent = Agent(agent_dir)
     try:
         asyncio.run(agent.run_forever())
     except KeyboardInterrupt:
         pass
+    return 0
+
+
+def cmd_overlay(args: argparse.Namespace) -> int:
+    from .common.wireguard import OverlayError
+    from .server.overlay import init_overlay
+
+    try:
+        info = init_overlay(Path(args.data_dir), args.endpoint, network=args.network,
+                            listen_port=args.listen_port, interface=args.interface,
+                            require_overlay=args.require)
+    except (OverlayError, FileExistsError) as exc:
+        sys.exit(str(exc))
+    print(f"Overlay {info['network']} configured; control plane address {info['server_address']}")
+    print(f"Server WireGuard public key: {info['server_public_key']}")
+    print(f"Server tunnel config: {info['config_file']}")
+    print("The TLS certificate was re-issued from the same CA to cover the overlay address;")
+    print("enrolled devices keep their ca.pem. Restart `syrus serve` to load it.")
+    if info["require_overlay"]:
+        print("Device sessions will only be accepted from each device's own overlay address.")
     return 0
 
 
@@ -266,6 +296,9 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--token", required=True)
     e.add_argument("--name", required=True)
     e.add_argument("--root", action="append", help="filesystem root the agent may expose (repeatable)")
+    e.add_argument("--overlay", action="store_true", help="also join the WireGuard overlay")
+    e.add_argument("--keep-direct-url", action="store_true",
+                   help="with --overlay, keep using --server instead of the overlay address")
     asub.add_parser("run")
     s.set_defaults(fn=cmd_agent)
 
@@ -280,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--ttl", type=int, default=900)
     csub.add_parser("devices")
     csub.add_parser("agents")
+    csub.add_parser("overlay", help="WireGuard overlay status and peers")
+    csub.add_parser("overlay-sync", help="rewrite the overlay config and push peers to the interface")
     t = csub.add_parser("agent-token", help="create a single-use token for an independent agent")
     t.add_argument("name")
     t.add_argument("--host", required=True, help="registered host device name")
@@ -331,6 +366,19 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--limit", type=int, default=40)
     csub.add_parser("verify", help="verify the audit log hash chain")
     s.set_defaults(fn=cmd_ctl)
+
+    s = sub.add_parser("overlay", help="WireGuard overlay setup on the control-plane host")
+    osub = s.add_subparsers(dest="overlay_cmd", required=True)
+    r = osub.add_parser("init", help="configure the overlay for this control plane")
+    r.add_argument("--data-dir", default=str(default_data_dir()))
+    r.add_argument("--endpoint", action="append", required=True,
+                   help="public host:port devices use to reach this machine (repeatable, e.g. home and hotspot)")
+    r.add_argument("--network", default="10.77.0.0/24")
+    r.add_argument("--listen-port", type=int, default=51820)
+    r.add_argument("--interface", default="syrus0")
+    r.add_argument("--require", action="store_true",
+                   help="accept device sessions only from their overlay address")
+    s.set_defaults(fn=cmd_overlay)
 
     s = sub.add_parser("bench", help="benchmark the planner against the scenario suite")
     bsub = s.add_subparsers(dest="bench_cmd", required=True)

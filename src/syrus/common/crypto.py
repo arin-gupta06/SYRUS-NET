@@ -120,6 +120,14 @@ def generate_tls(tls_dir: Path, hosts: Iterable[str]) -> None:
         .sign(ca_key, hashes.SHA256())
     )
 
+    (tls_dir / "ca.pem").write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+    write_secret(tls_dir / "ca.key", _pem_key(ca_key))
+    _issue_server_cert(tls_dir, ca_key, ca_cert, hosts)
+
+
+def _issue_server_cert(tls_dir: Path, ca_key: ec.EllipticCurvePrivateKey, ca_cert: x509.Certificate,
+                       hosts: Iterable[str]) -> None:
+    now = dt.datetime.now(dt.timezone.utc)
     sans: list[x509.GeneralName] = []
     for h in dict.fromkeys(hosts):
         try:
@@ -140,8 +148,14 @@ def generate_tls(tls_dir: Path, hosts: Iterable[str]) -> None:
         .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .sign(ca_key, hashes.SHA256())
     )
-
-    (tls_dir / "ca.pem").write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-    write_secret(tls_dir / "ca.key", _pem_key(ca_key))
-    (tls_dir / "server.pem").write_bytes(srv_cert.public_bytes(serialization.Encoding.PEM))
     write_secret(tls_dir / "server.key", _pem_key(srv_key))
+    (tls_dir / "server.pem").write_bytes(srv_cert.public_bytes(serialization.Encoding.PEM))
+
+
+def reissue_server_cert(tls_dir: Path, hosts: Iterable[str]) -> None:
+    """New server certificate for ``hosts`` from the existing CA (devices keep their ca.pem)."""
+    ca_key = serialization.load_pem_private_key((tls_dir / "ca.key").read_bytes(), password=None)
+    ca_cert = x509.load_pem_x509_certificate((tls_dir / "ca.pem").read_bytes())
+    if not isinstance(ca_key, ec.EllipticCurvePrivateKey):
+        raise ValueError("unexpected CA key type")
+    _issue_server_cert(tls_dir, ca_key, ca_cert, hosts)

@@ -20,7 +20,8 @@ Planning documents are in [`docs/`](docs/).
 | Device agent + host adapter | `src/syrus/agent` | working |
 | LLM planner (Ollama, Qwen3-8B) | `server/planner.py` | working; benchmarked (see below) |
 | Planner benchmark (`syrus bench run` / `compare`) | `src/syrus/bench` | working |
-| WireGuard overlay, standby failover, full QLoRA→GGUF pipeline | | not done yet |
+| WireGuard overlay (keys, IP allocation, peer add/remove, roaming) | `common/wireguard.py`, `server/overlay.py` | working; tested with a mock adapter, **not yet on a live tunnel** |
+| Standby failover, full QLoRA→GGUF pipeline | | not done yet |
 
 ## Security model
 
@@ -82,7 +83,14 @@ readable key behind. `.gitignore` excludes keys, certificates, tokens and SQLite
 
 ## Known limitations
 
-- Transport is TLS over the existing network. A WireGuard overlay (doc 02) is not built yet.
+- WireGuard overlay (optional): `syrus overlay init --endpoint <host:port> [--endpoint ...] [--require]` on the
+  control plane, then `syrus agent enroll ... --overlay` on each device. Enrollment registers the device's
+  WireGuard key (bound into its signed proof), allocates an address that is never reused, and writes an
+  owner-only client config that routes only the overlay network. Revoking a device removes its peer. TLS, the
+  session challenge and signed jobs still run inside the tunnel; with `--require` a device session is accepted
+  only from that device's overlay address. SYRUS only touches its own interface (`syrus0`) via `wg` and never
+  changes routes or DNS. Bringing the interface up (installing WireGuard, importing the config) is a manual,
+  admin step. Without `wg` everything still works over plain TLS and `syrus ctl overlay` says why.
 - Crash recovery: every signed job is stored before it is sent. After a control-plane restart, approval waits
   resume with their original deadline. A side-effecting device job that was in flight is settled by asking the
   device for a signed, nonce-bound outcome: its result is adopted if it ran, it is re-sent once if the device
