@@ -29,6 +29,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 syrus = ["policy.default.yaml", "models.default.json"]
+"syrus.bench" = ["scenarios.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

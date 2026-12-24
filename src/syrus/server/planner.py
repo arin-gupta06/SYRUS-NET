@@ -158,10 +158,11 @@ def relevant_capabilities(registry: dict[str, Any]) -> list[dict[str, Any]]:
 
 class Planner:
     def __init__(self, base_url: str = "http://127.0.0.1:11434", model: str = "qwen3:8b",
-                 timeout_s: float = 180.0):
+                 timeout_s: float = 180.0, options: dict[str, Any] | None = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_s = timeout_s
+        self.options = {"temperature": 0, "num_ctx": 8192, **(options or {})}
 
     def _messages(self, intent: str, devices: list[dict[str, Any]], feedback: str | None,
                   previous_plan: dict[str, Any] | None = None,
@@ -177,7 +178,7 @@ class Planner:
             "format": PLAN_SCHEMA,
             "stream": False,
             "think": False,
-            "options": {"temperature": 0, "num_ctx": 8192},
+            "options": self.options,
         }
         try:
             async with httpx.AsyncClient(timeout=self.timeout_s) as client:

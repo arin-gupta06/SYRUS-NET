@@ -18,8 +18,9 @@ Planning documents are in [`docs/`](docs/).
 | Operator dashboard (session cookie + CSRF) | `server/ui.py` | working |
 | Hash-chained audit log with head anchor | `server/db.py` | working |
 | Device agent + host adapter | `src/syrus/agent` | working |
-| LLM planner (Ollama, Qwen3-8B) | `server/planner.py` | written, **not yet benchmarked** |
-| WireGuard overlay, QLoRA fine-tuning, benchmark | | not started |
+| LLM planner (Ollama, Qwen3-8B) | `server/planner.py` | working; benchmarked (see below) |
+| Planner benchmark (`syrus bench run` / `compare`) | `src/syrus/bench` | working |
+| WireGuard overlay, standby failover, full QLoRA→GGUF pipeline | | not done yet |
 
 ## Security model
 
@@ -91,4 +92,7 @@ readable key behind. `.gitignore` excludes keys, certificates, tokens and SQLite
   size-capped JSON inside random-boundary `UNTRUSTED_TOOL_OUTPUT` markers. Every follow-up step is re-validated
   (schema, live registry, policy), carries `tool_output` taint so it can never use a consent grant, and is bounded
   by `max_replans` (default 3), `max_steps` and the task time budget. Steps within a task run sequentially.
-- The planner has not been benchmarked.
+- Planner quality (qwen3:8b, 42 cases × 2 runs, RTX 5050 8 GB, `docs/benchmarks/baseline_qwen3-8b.md`):
+  100% valid JSON, 79.8% correct behaviour, 70% correct capability and target, 15.2% unnecessary clarification
+  questions, 50% correct `needs_followup`, p50 latency 6.3 s. It proposed 9 unsafe steps; every one was stopped by
+  the validator, policy, host adapter or a human approval. Reproduce with `syrus bench run --model qwen3:8b`.

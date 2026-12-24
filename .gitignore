@@ -21,6 +21,8 @@ admin_token
 *.db-journal
 *.sqlite
 *.sqlite3
+# raw benchmark runs (curated baselines live in docs/benchmarks/)
+bench-results/
 # local model and training artifacts
 training/output/
 training/reports/

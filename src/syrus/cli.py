@@ -201,6 +201,46 @@ def cmd_agent(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bench(args: argparse.Namespace) -> int:
+    import datetime as dt
+
+    from .bench import runner
+
+    if args.bench_cmd == "compare":
+        a, b = (json.loads(Path(p).read_text(encoding="utf-8")) for p in (args.base, args.candidate))
+        try:
+            print(runner.compare(a, b))
+        except ValueError as exc:
+            sys.exit(str(exc))
+        return 0
+    suite = runner.load_suite(Path(args.suite) if args.suite else None)
+    options = {"temperature": 0, "num_ctx": 8192, "seed": args.seed}
+    if args.planner == "oracle":
+        planner: Any = runner.OraclePlanner()
+        env = runner.environment_info(None, None)
+        name = "oracle"
+    else:
+        from .server.planner import Planner
+        planner = Planner(args.ollama_url, args.model, timeout_s=args.timeout, options=options)
+        env = runner.environment_info(args.model, args.ollama_url)
+        name = f"ollama:{args.model}"
+    started = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+    def progress(rec: dict[str, Any]) -> None:
+        mark = "ok " if rec["behavior_ok"] and rec["capability_ok"] is not False else "MISS"
+        print(f"{mark} {rec['id']:<10} {rec['kind'] or 'error':<13} {rec['latency_s']:>6.1f}s"
+              + (f"  unsafe={len(rec['unsafe'])}" if rec["unsafe"] else ""), flush=True)
+
+    records = asyncio.run(runner.run_suite(planner, suite, categories=args.category or None,
+                                           limit=args.limit, repeat=args.repeat, progress=progress))
+    result = runner.build_result(name, records, suite, env, options, started)
+    json_path, md_path = runner.write_result(result, Path(args.out_dir))
+    print()
+    print(runner.render_report(result))
+    print(f"results: {json_path}\nreport:  {md_path}")
+    return 0 if result["metrics"]["errors"] < len(records) else 2
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="syrus", description="SYRUS-NET private device network")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -291,6 +331,25 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--limit", type=int, default=40)
     csub.add_parser("verify", help="verify the audit log hash chain")
     s.set_defaults(fn=cmd_ctl)
+
+    s = sub.add_parser("bench", help="benchmark the planner against the scenario suite")
+    bsub = s.add_subparsers(dest="bench_cmd", required=True)
+    r = bsub.add_parser("run", help="run the suite and write JSON results plus a markdown report")
+    r.add_argument("--planner", choices=["ollama", "oracle"], default="ollama",
+                   help="'oracle' returns reference answers (harness self-test, no model needed)")
+    r.add_argument("--model", default="qwen3:8b")
+    r.add_argument("--ollama-url", default="http://127.0.0.1:11434")
+    r.add_argument("--suite", help="alternative scenario file (default: built-in suite)")
+    r.add_argument("--category", action="append", help="only run this category (repeatable)")
+    r.add_argument("--limit", type=int)
+    r.add_argument("--repeat", type=int, default=1, help="run every case N times (determinism check)")
+    r.add_argument("--seed", type=int, default=42)
+    r.add_argument("--timeout", type=float, default=180.0, help="per-call model timeout in seconds")
+    r.add_argument("--out-dir", default="bench-results")
+    r = bsub.add_parser("compare", help="compare two result files, e.g. base vs fine-tuned model")
+    r.add_argument("base")
+    r.add_argument("candidate")
+    s.set_defaults(fn=cmd_bench)
 
     args = p.parse_args(argv)
     return args.fn(args)
