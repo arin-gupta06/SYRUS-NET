@@ -170,7 +170,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:10px;letter-spacing:.08
 </head>
 <body>
 
-<div id="loginWrap" class="hidden">
+<div id="loginWrap">
   <div class="login-card">
     <div class="brand" style="margin-bottom:14px">
       <svg width="26" height="26" viewBox="0 0 32 32" fill="none"><path d="M16 3L6 13l10 6 10-6L16 3zm0 26l10-10-10-6-10 6 10 10z" stroke="#7dd3fc" stroke-width="1.8"/></svg>
