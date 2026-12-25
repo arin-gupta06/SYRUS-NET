@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 _COMPLEX_RE = re.compile(
-    r"\b(then|after|if|read|write|click|type|run|exec|eera|file|folder)\b",
+    r"\b(then|after|if|write|click|type|run|exec|eera|file|folder)\b",
     re.IGNORECASE,
 )
 _APP_RE = re.compile(r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([a-z0-9_. -]+?)\s*$", re.IGNORECASE)
