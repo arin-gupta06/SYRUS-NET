@@ -317,6 +317,21 @@ function setCoreState(mode,msg){
   if(msg)$('coreSpeech').textContent=msg;
 }
 
+function pickVoice(){
+  const voices=window.speechSynthesis.getVoices()||[];
+  const prefs=[
+    v=>/ryan|george|daniel|google uk english male/i.test(v.name)&&/natural|online|google/i.test(v.name),
+    v=>/natural|neural|online/i.test(v.name)&&/en[-_]/i.test(v.lang)&&!/aria|jenny|sonia|libby|zira/i.test(v.name),
+    v=>/ryan|george|daniel|guy|steffan|brian|christopher|google uk english male/i.test(v.name),
+    v=>/natural|neural|online/i.test(v.name)&&/en[-_]/i.test(v.lang),
+    v=>/en[-_]gb/i.test(v.lang),
+    v=>/en[-_]/i.test(v.lang),
+  ];
+  for(const fn of prefs){const m=voices.find(fn);if(m)return m;}
+  return voices[0]||null;
+}
+if('speechSynthesis' in window){window.speechSynthesis.onvoiceschanged=()=>{pickVoice()}}
+
 function speak(text){
   if(!text)return;
   $('coreSpeech').textContent=text;
@@ -328,7 +343,9 @@ function speak(text){
   try{
     window.speechSynthesis.cancel();
     const u=new SpeechSynthesisUtterance(text);
-    u.rate=0.98;u.pitch=0.88;
+    const v=pickVoice();
+    if(v)u.voice=v;
+    u.rate=0.96;u.pitch=0.92;
     u.onstart=()=>{isSpeaking=true;setCoreState('speaking',text)};
     u.onboundary=()=>{speakLevel=0.95};
     u.onend=()=>{isSpeaking=false;speakLevel=0;setCoreState('observing')};
