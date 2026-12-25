@@ -9,9 +9,10 @@ import re
 from typing import Any
 
 _COMPLEX_RE = re.compile(
-    r"\b(then|after|if|read|write|open|launch|click|type|run|exec|eera|file|folder)\b",
+    r"\b(then|after|if|read|write|click|type|run|exec|eera|file|folder)\b",
     re.IGNORECASE,
 )
+_APP_RE = re.compile(r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([a-z0-9_.-]+)\s*$", re.IGNORECASE)
 _WIFI_RE = re.compile(r"\b(wi-?fi|ssid|signal|wireless|network details?)\b", re.IGNORECASE)
 _LAN_RE = re.compile(r"\b(lan devices?|connected devices?|arp|network devices?|devices? on (?:my |the )?network)\b", re.IGNORECASE)
 _SYS_RE = re.compile(r"\b(system info|specs?|specification|cpu|ram|memory|free disk|disk space|uptime|hostname)\b", re.IGNORECASE)
@@ -32,10 +33,17 @@ def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | No
     if target is None:
         return None
 
-    offered = {c.get("name") for c in target.get("capabilities", [])}
+    offered = {c.get("name"): c.get("meta", {}) for c in target.get("capabilities", [])}
     cap: str | None = None
+    args: dict[str, Any] = {}
     purpose = ""
-    if _LAN_RE.search(text) and "net.lan_devices" in offered:
+    m_app = _APP_RE.match(text)
+    if m_app and "pilot.app.launch" in offered:
+        app_id = m_app.group(1).lower()
+        apps = [a.lower() for a in offered["pilot.app.launch"].get("apps", [])]
+        if app_id in apps:
+            cap, args, purpose = "pilot.app.launch", {"app_id": app_id}, f"launch {app_id}"
+    elif _LAN_RE.search(text) and "net.lan_devices" in offered:
         cap, purpose = "net.lan_devices", "inspect local ARP/neighbor devices"
     elif _WIFI_RE.search(text) and "net.wifi_info" in offered:
         cap, purpose = "net.wifi_info", "inspect Wi-Fi and local interfaces"
@@ -52,7 +60,7 @@ def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | No
             "device": target["name"],
             "agent": None,
             "capability": cap,
-            "args": {},
+            "args": args,
             "depends_on": [],
             "purpose": purpose,
         }],

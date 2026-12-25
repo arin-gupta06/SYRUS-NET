@@ -205,16 +205,19 @@ def test_mic_whisper_input_and_voice_enrollment_errors(monkeypatch, tmp_path: Pa
 def test_fastpath_routes_unambiguous_network_and_system_queries():
     reg = {"devices": [{"name": "laptop", "online": True, "capabilities": [
         {"name": "system.info"}, {"name": "net.wifi_info"}, {"name": "net.lan_devices"},
+        {"name": "pilot.app.launch", "meta": {"apps": ["calculator", "notepad"]}},
     ]}]}
     p1 = match_fastpath("get me wifi details", reg)
     p2 = match_fastpath("list connected devices on my network", reg)
     p3 = match_fastpath("check cpu and ram specs", reg)
+    p4 = match_fastpath("open calculator", reg)
     assert p1 is not None and p1["steps"][0]["capability"] == "net.wifi_info"
     assert p2 is not None and p2["steps"][0]["capability"] == "net.lan_devices"
     assert p3 is not None and p3["steps"][0]["capability"] == "system.info"
-    # Complex/multi-step or write requests fall back to the LLM planner
+    assert p4 is not None and p4["steps"][0]["capability"] == "pilot.app.launch" and p4["steps"][0]["args"] == {"app_id": "calculator"}
+    # Complex/multi-step or unallowlisted requests fall back to the LLM planner
     assert match_fastpath("check wifi and read notes.txt", reg) is None
-    assert match_fastpath("open notepad", reg) is None
+    assert match_fastpath("open unknownapp", reg) is None
 
 
 def test_windows_pilot_driver_foreground_guard_and_voice_endpoints(data_dir: Path, monkeypatch):
