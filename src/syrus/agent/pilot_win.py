@@ -58,7 +58,7 @@ class WindowsPilotDriver:
             raise RuntimeError("WindowsPilotDriver requires Windows")
         self._require_foreground(window)
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        user32.SetCursorPos(int(x), int(y))
+        user32.SetCursorPos(x, y)
         if button == "right":
             user32.mouse_event(0x0008, 0, 0, 0, 0)
             user32.mouse_event(0x0010, 0, 0, 0, 0)
@@ -69,7 +69,7 @@ class WindowsPilotDriver:
         else:
             user32.mouse_event(0x0002, 0, 0, 0, 0)
             user32.mouse_event(0x0004, 0, 0, 0, 0)
-        return {"clicked": True, "window": window, "x": int(x), "y": int(y), "button": button}
+        return {"clicked": True, "window": window, "x": x, "y": y, "button": button}
 
     def type_text(self, window: str, text: str, press_enter: bool = False) -> dict[str, Any]:
         if sys.platform != "win32":
@@ -97,3 +97,4 @@ class WindowsPilotDriver:
                 inp = _INPUT(type=1, ki=_KEYBDINPUT(0x0D, 0, flags, 0, None))
                 user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
         return {"typed": len(text), "window": window, "press_enter": press_enter}
+

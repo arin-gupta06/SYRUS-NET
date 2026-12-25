@@ -206,9 +206,12 @@ def test_fastpath_routes_unambiguous_network_and_system_queries():
     reg = {"devices": [{"name": "laptop", "online": True, "capabilities": [
         {"name": "system.info"}, {"name": "net.wifi_info"}, {"name": "net.lan_devices"},
     ]}]}
-    assert match_fastpath("get me wifi details", reg)["steps"][0]["capability"] == "net.wifi_info"
-    assert match_fastpath("list connected devices on my network", reg)["steps"][0]["capability"] == "net.lan_devices"
-    assert match_fastpath("check cpu and ram specs", reg)["steps"][0]["capability"] == "system.info"
+    p1 = match_fastpath("get me wifi details", reg)
+    p2 = match_fastpath("list connected devices on my network", reg)
+    p3 = match_fastpath("check cpu and ram specs", reg)
+    assert p1 is not None and p1["steps"][0]["capability"] == "net.wifi_info"
+    assert p2 is not None and p2["steps"][0]["capability"] == "net.lan_devices"
+    assert p3 is not None and p3["steps"][0]["capability"] == "system.info"
     # Complex/multi-step or write requests fall back to the LLM planner
     assert match_fastpath("check wifi and read notes.txt", reg) is None
     assert match_fastpath("open notepad", reg) is None
