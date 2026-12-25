@@ -59,8 +59,19 @@ def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
     shared = agent_dir / "shared"
     roots = roots if roots is not None else [str(shared)]
     commands = commands if commands is not None else DEFAULT_COMMANDS
-    pilot_apps = {"calculator": ["calc.exe"], "notepad": ["notepad.exe"], "paint": ["mspaint.exe"]} if sys.platform == "win32" else {}
-    pilot_windows = ["calculator", "notepad", "paint"] if sys.platform == "win32" else []
+    pilot_apps = (
+        {
+            "calculator": ["calc.exe"],
+            "notepad": ["notepad.exe"],
+            "paint": ["mspaint.exe"],
+            "explorer": ["explorer.exe"],
+            "edge": ["cmd.exe", "/c", "start", "", "msedge"],
+            "chrome": ["cmd.exe", "/c", "start", "", "chrome"],
+            "settings": ["cmd.exe", "/c", "start", "", "ms-settings:"],
+        }
+        if sys.platform == "win32" else {}
+    )
+    pilot_windows = ["calculator", "notepad", "paint", "explorer", "edge", "chrome"] if sys.platform == "win32" else []
 
     key = crypto.generate_identity()
     pub = crypto.public_b64(key)

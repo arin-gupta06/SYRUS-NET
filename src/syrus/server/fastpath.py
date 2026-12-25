@@ -12,7 +12,15 @@ _COMPLEX_RE = re.compile(
     r"\b(then|after|if|read|write|click|type|run|exec|eera|file|folder)\b",
     re.IGNORECASE,
 )
-_APP_RE = re.compile(r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([a-z0-9_.-]+)\s*$", re.IGNORECASE)
+_APP_RE = re.compile(r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([a-z0-9_. -]+?)\s*$", re.IGNORECASE)
+_APP_ALIASES = {
+    "file explorer": "explorer",
+    "files": "explorer",
+    "calc": "calculator",
+    "browser": "edge",
+    "microsoft edge": "edge",
+    "google chrome": "chrome",
+}
 _WIFI_RE = re.compile(r"\b(wi-?fi|ssid|signal|wireless|network details?)\b", re.IGNORECASE)
 _LAN_RE = re.compile(r"\b(lan devices?|connected devices?|arp|network devices?|devices? on (?:my |the )?network)\b", re.IGNORECASE)
 _SYS_RE = re.compile(r"\b(system info|specs?|specification|cpu|ram|memory|free disk|disk space|uptime|hostname)\b", re.IGNORECASE)
@@ -39,7 +47,8 @@ def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | No
     purpose = ""
     m_app = _APP_RE.match(text)
     if m_app and "pilot.app.launch" in offered:
-        app_id = m_app.group(1).lower()
+        raw_app = " ".join(m_app.group(1).lower().split())
+        app_id = _APP_ALIASES.get(raw_app, raw_app)
         apps = [a.lower() for a in offered["pilot.app.launch"].get("apps", [])]
         if app_id in apps:
             cap, args, purpose = "pilot.app.launch", {"app_id": app_id}, f"launch {app_id}"
