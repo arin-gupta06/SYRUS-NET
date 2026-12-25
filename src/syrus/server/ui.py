@@ -51,6 +51,7 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SYRUS-NET · Network Command</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 2L6 12l10 5 10-5L16 2zM6 20l10 10 10-10-10-5-10 5z' fill='none' stroke='%237dd3fc' stroke-width='2'/%3E%3C/svg%3E">
 <style>
 :root{
   color-scheme:dark;
@@ -567,6 +568,10 @@ def add_ui(app: FastAPI, admin_dependency) -> None:
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index() -> str:
         return PAGE
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
 
     @app.post("/v1/session", dependencies=[Depends(admin_dependency)])
     async def session(response: Response) -> dict[str, Any]:
