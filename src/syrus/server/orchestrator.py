@@ -471,7 +471,7 @@ class Orchestrator:
         if timeout <= 0:
             raise PlannerError(f"task exceeded its {task['budget']['max_duration_s']}s time budget")
         kwargs: dict[str, Any] = {"observations": observations} if observations else {}
-        if not observations and not feedback and previous_plan is None and not task.get("context"):
+        if not observations and not feedback and previous_plan is None:
             fast = match_fastpath(task["intent"], self.registry_view())
             if fast is not None:
                 return fast
