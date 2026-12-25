@@ -273,3 +273,30 @@ def test_openultron_features_fastpath_and_web_handlers(monkeypatch):
     h = HostAdapter([], {})
     assert h.execute("web.weather", {"location": "Pune"})["temp_c"] == "26"
     assert "programming language" in h.execute("web.search", {"query": "Python"})["summary"]
+
+
+def test_fs_find_and_pilot_ui_inspect(tmp_path: Path):
+    (tmp_path / "projects" / "n8n").mkdir(parents=True)
+    (tmp_path / "projects" / "notes.txt").write_text("hi")
+
+    class _InspectDriver(_FakePilotDriver):
+        def inspect_window(self, window: str | None = None, max_controls: int = 40) -> dict:
+            return {"window": window or "Calculator", "count": 1,
+                    "controls": [{"id": 1, "name": "Equals", "class": "Button", "x": 100, "y": 200}]}
+
+    host = HostAdapter([str(tmp_path)], {}, pilot_windows=["calculator"], pilot_driver=_InspectDriver(),
+                       idle_ms_fn=lambda: 5000)
+    assert {"fs.find", "pilot.ui.inspect"} <= host.offered()
+    found = host.execute("fs.find", {"query": "n8n", "kind": "dir"})
+    assert found["count"] == 1 and found["matches"][0]["name"] == "n8n"
+    inspected = host.execute("pilot.ui.inspect", {"window": "Calculator"})
+    assert inspected["count"] == 1 and inspected["controls"][0]["name"] == "Equals"
+    with pytest.raises(HostError, match="sensitive"):
+        host.execute("pilot.ui.inspect", {"window": "1Password"})
+
+    reg = {"devices": [{"name": "laptop", "online": True, "capabilities": [
+        {"name": "fs.find"}, {"name": "pilot.ui.inspect"},
+    ]}]}
+    fp = match_fastpath("open File Explorer and search for the 'n8n' folder", reg)
+    assert fp is not None and fp["steps"][0]["capability"] == "fs.find"
+    assert fp["steps"][0]["args"] == {"query": "n8n", "kind": "dir"}

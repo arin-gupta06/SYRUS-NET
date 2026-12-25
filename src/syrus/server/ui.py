@@ -416,6 +416,11 @@ function summarizeTaskResult(t){
       parts.push(`Listed ${(r.entries||[]).length} items in ${r.path||'folder'}.`);
     }else if(s.capability==='fs.read'){
       parts.push(`Read ${r.path||'file'}: ${String(r.content||'').slice(0,160)}`);
+    }else if(s.capability==='fs.find'){
+      const first=(r.matches||[]).slice(0,3).map(m=>m.path).join(', ');
+      parts.push(r.count?`Found ${r.count} match${r.count===1?'':'es'} for ${r.query}: ${first}`:`No matches found for ${r.query}.`);
+    }else if(s.capability==='pilot.ui.inspect'){
+      parts.push(`Inspected ${r.window||'window'}: ${r.count||0} controls found.`);
     }else if(s.capability==='web.weather'){
       parts.push(`Weather in ${r.location||'your area'}: ${r.temp_c??'?'} degrees Celsius, ${r.condition||''}, humidity ${r.humidity??'?'} percent.`);
     }else if(s.capability==='web.search'){

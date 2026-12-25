@@ -81,6 +81,17 @@ class WebSearchArgs(_Args):
     query: str = Field(min_length=2, max_length=200)
 
 
+class FsFindArgs(_Args):
+    query: str = Field(min_length=1, max_length=120)
+    kind: Literal["any", "file", "dir"] = "any"
+    max_results: int = Field(default=20, ge=1, le=50)
+
+
+class PilotInspectArgs(_Args):
+    window: str | None = Field(default=None, max_length=120)
+    max_controls: int = Field(default=40, ge=1, le=100)
+
+
 @dataclass(frozen=True)
 class Capability:
     name: str
@@ -95,6 +106,7 @@ CATALOG: dict[str, Capability] = {
         Capability("system.info", "OS, CPU, memory, disk and uptime of a device", "low", SystemInfoArgs),
         Capability("fs.list", "List a directory inside the device's allowed roots", "low", FsListArgs),
         Capability("fs.read", "Read a text file inside the device's allowed roots", "medium", FsReadArgs),
+        Capability("fs.find", "Search for files or folders by name inside the device's allowed roots", "low", FsFindArgs),
         Capability("net.tcp_check", "Test whether this device can open a TCP connection to host:port", "low", TcpCheckArgs),
         Capability("net.wifi_info", "Read current Wi-Fi connection (SSID, signal) and local network interfaces", "low", SystemInfoArgs),
         Capability("net.lan_devices", "List devices visible in this machine's local ARP/neighbor table", "low", SystemInfoArgs),
@@ -103,6 +115,7 @@ CATALOG: dict[str, Capability] = {
         Capability("eera.mcp.call", "Invoke an allowlisted Eera MCP tool inside the Eera product", "high", EeraMcpCallArgs),
         Capability("eera.task.submit", "Submit an objective to Eera's internal task engine", "high", EeraTaskArgs),
         Capability("pilot.screen.capture", "Capture a bounded screenshot or window metadata", "medium", PilotScreenArgs),
+        Capability("pilot.ui.inspect", "Inspect visible UI controls and coordinates of an allowlisted window", "low", PilotInspectArgs),
         Capability("pilot.app.launch", "Launch a pre-approved application (by ID) from the device's allowlist", "high", PilotAppArgs),
         Capability("pilot.ui.click", "Click inside an allowlisted application window (aborts on user input)", "high", PilotClickArgs),
         Capability("pilot.ui.type", "Type text into an allowlisted application window (aborts on user input)", "high", PilotTypeArgs),

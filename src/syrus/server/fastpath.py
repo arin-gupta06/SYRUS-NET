@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 _COMPLEX_RE = re.compile(
-    r"\b(then|after|if|read(?!\s+clipboard)|write|click|type|run|exec|eera|file|folder)\b",
+    r"\b(then|after|if|read(?!\s+clipboard)|write|click|type|run|exec|eera|file(?!\s+explorer))\b",
     re.IGNORECASE,
 )
 _APP_RE = re.compile(r"^\s*(?:please\s+)?(?:open|launch|start)\s+(?:the\s+)?([a-z0-9_. -]+?)\s*$", re.IGNORECASE)
@@ -28,6 +28,10 @@ _WEATHER_RE = re.compile(r"^\s*(?:what(?:'s| is) the )?weather(?:\s+(?:in|at|for
 _SEARCH_RE = re.compile(r"^\s*(?:search|look up|google|who is|what is)\s+(.+?)\s*\??\s*$", re.IGNORECASE)
 _LOCK_RE = re.compile(r"\b(lock (?:my )?(?:pc|computer|laptop|screen|workstation))\b", re.IGNORECASE)
 _CLIP_RE = re.compile(r"\b(clipboard|what(?:'s| is) copied)\b", re.IGNORECASE)
+_FIND_RE = re.compile(
+    r"(?:find|search(?:\s+for)?)\s+(?:the\s+)?['\"]?([a-zA-Z0-9_.-]+)['\"]?\s+(?:folder|directory|file)\b",
+    re.IGNORECASE,
+)
 
 
 def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | None:
@@ -72,6 +76,10 @@ def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | No
         cap, args, purpose = "system.media", {"action": "volume_down"}, "decrease volume"
     elif re.search(r"\bmute\b", text, re.I) and "system.media" in offered:
         cap, args, purpose = "system.media", {"action": "mute"}, "mute audio"
+    elif (m_f := _FIND_RE.search(text)) and "fs.find" in offered:
+        q = m_f.group(1).strip()
+        kind = "dir" if re.search(r"\b(folder|directory)\b", text, re.I) else "file"
+        cap, args, purpose = "fs.find", {"query": q, "kind": kind}, f"find {kind} matching {q}"
     elif (m_w := _WEATHER_RE.match(text)) and "web.weather" in offered:
         loc = (m_w.group(1) or "").strip()
         cap, args, purpose = "web.weather", {"location": loc}, f"check weather{f' in {loc}' if loc else ''}"

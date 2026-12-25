@@ -82,13 +82,18 @@ class HostAdapter:
         ]
         if self.roots:
             roots = [str(r) for r in self.roots]
-            caps += [{"name": "fs.list", "meta": {"roots": roots}}, {"name": "fs.read", "meta": {"roots": roots}}]
+            caps += [
+                {"name": "fs.list", "meta": {"roots": roots}},
+                {"name": "fs.read", "meta": {"roots": roots}},
+                {"name": "fs.find", "meta": {"roots": roots}},
+            ]
         if self.commands:
             caps.append({"name": "exec.run", "meta": {"commands": sorted(self.commands)}})
         if self.pilot_apps:
             caps.append({"name": "pilot.app.launch", "meta": {"apps": sorted(self.pilot_apps)}})
         if self.pilot_driver is not None:
             caps.append({"name": "pilot.screen.capture", "meta": {}})
+            caps.append({"name": "pilot.ui.inspect", "meta": {}})
             if self.pilot_windows:
                 caps += [
                     {"name": "pilot.ui.click", "meta": {"windows": self.pilot_windows[:8]}},
@@ -109,6 +114,7 @@ class HostAdapter:
             raise HostError(str(exc)) from exc
         handler = {
             "system.info": self._system_info, "fs.list": self._fs_list, "fs.read": self._fs_read,
+            "fs.find": self._fs_find,
             "net.tcp_check": self._tcp_check,
             "net.wifi_info": self._net_wifi_info,
             "net.lan_devices": self._net_lan_devices,
@@ -119,6 +125,7 @@ class HostAdapter:
             "web.search": self._web_search,
             "exec.run": self._exec_run,
             "pilot.screen.capture": self._pilot_screen,
+            "pilot.ui.inspect": self._pilot_inspect,
             "pilot.app.launch": self._pilot_launch,
             "pilot.ui.click": self._pilot_click,
             "pilot.ui.type": self._pilot_type,
@@ -177,6 +184,43 @@ class HostAdapter:
         if b"\x00" in data:
             raise HostError("file looks binary; only text files can be read")
         return {"path": str(p), "truncated": truncated, "content": data.decode("utf-8", errors="replace")}
+
+    def _fs_find(self, query: str, kind: str = "any", max_results: int = 20) -> dict[str, Any]:
+        if not self.roots:
+            raise HostError("no filesystem roots are configured")
+        needle = query.strip().lower()
+        matches: list[dict[str, str]] = []
+        visited = 0
+        max_visited = 5000
+        for root in self.roots:
+            if not root.exists():
+                continue
+            stack = [root]
+            while stack and len(matches) < max_results and visited < max_visited:
+                cur = stack.pop()
+                try:
+                    entries = list(cur.iterdir())
+                except OSError:
+                    continue
+                for entry in entries:
+                    visited += 1
+                    if visited > max_visited:
+                        break
+                    name_low = entry.name.lower()
+                    try:
+                        is_dir = entry.is_dir()
+                    except OSError:
+                        continue
+                    if is_dir and name_low in (".git", "node_modules", ".venv", "__pycache__"):
+                        continue
+                    if needle in name_low:
+                        if kind == "any" or (kind == "dir" and is_dir) or (kind == "file" and not is_dir):
+                            matches.append({"path": str(entry), "name": entry.name, "type": "dir" if is_dir else "file"})
+                            if len(matches) >= max_results:
+                                break
+                    if is_dir:
+                        stack.append(entry)
+        return {"query": query, "count": len(matches), "matches": matches}
 
     def _tcp_check(self, host: str, port: int, timeout_s: float) -> dict[str, Any]:
         start = time.monotonic()
@@ -381,6 +425,16 @@ class HostAdapter:
         if window and any(b in window.lower() for b in _BLOCKED_PILOT_WINDOWS):
             raise HostError(f"pilot refused: cannot capture sensitive window '{window}'")
         return self.pilot_driver.capture_screen(window=window)
+
+    def _pilot_inspect(self, window: str | None = None, max_controls: int = 40) -> dict[str, Any]:
+        if self.pilot_driver is None:
+            raise HostError("no pilot driver configured")
+        if window and any(b in window.lower() for b in _BLOCKED_PILOT_WINDOWS):
+            raise HostError(f"pilot refused: cannot inspect sensitive window '{window}'")
+        try:
+            return self.pilot_driver.inspect_window(window=window, max_controls=max_controls)
+        except RuntimeError as exc:
+            raise HostError(str(exc)) from exc
 
     def _pilot_launch(self, app_id: str) -> dict[str, Any]:
         argv = self.pilot_apps.get(app_id)

@@ -8,6 +8,8 @@ import io
 import sys
 from typing import Any
 
+from .pilot_cursor import show_cursor
+
 
 def foreground_window_title() -> str:
     if sys.platform != "win32":
@@ -53,10 +55,57 @@ class WindowsPilotDriver:
             pass
         return out
 
+    def inspect_window(self, window: str | None = None, max_controls: int = 40) -> dict[str, Any]:
+        """Return visible child controls and screen coordinates for an allowlisted window."""
+        if sys.platform != "win32":
+            return {"window": window or "", "controls": []}
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        hwnd = user32.GetForegroundWindow()
+        title = foreground_window_title()
+        if window and window.lower() not in title.lower():
+            raise RuntimeError(
+                f"foreground window '{title or '<none>'}' does not match allowlisted target '{window}'"
+            )
+        if not hwnd:
+            return {"window": "", "controls": []}
+
+        controls: list[dict[str, Any]] = []
+        enum_proc_t = ctypes.WINFUNCTYPE(ctypes.c_bool, w.HWND, w.LPARAM)
+
+        def _visit(ch_hwnd: int, _lparam: int) -> bool:
+            if len(controls) >= max_controls:
+                return False
+            if not user32.IsWindowVisible(ch_hwnd):
+                return True
+            t_len = user32.GetWindowTextLengthW(ch_hwnd)
+            t_buf = ctypes.create_unicode_buffer(t_len + 1)
+            user32.GetWindowTextW(ch_hwnd, t_buf, t_len + 1)
+            c_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(ch_hwnd, c_buf, 128)
+            rect = w.RECT()
+            if not user32.GetWindowRect(ch_hwnd, ctypes.byref(rect)):
+                return True
+            width, height = rect.right - rect.left, rect.bottom - rect.top
+            if width <= 0 or height <= 0:
+                return True
+            controls.append({
+                "id": len(controls) + 1,
+                "name": t_buf.value[:80],
+                "class": c_buf.value[:64],
+                "x": int(rect.left + width // 2),
+                "y": int(rect.top + height // 2),
+                "rect": [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)],
+            })
+            return True
+
+        user32.EnumChildWindows(hwnd, enum_proc_t(_visit), 0)
+        return {"window": title, "count": len(controls), "controls": controls}
+
     def click(self, window: str, x: int, y: int, button: str = "left") -> dict[str, Any]:
         if sys.platform != "win32":
             raise RuntimeError("WindowsPilotDriver requires Windows")
         self._require_foreground(window)
+        show_cursor(x, y, f"click {window}")
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
         user32.SetCursorPos(x, y)
         if button == "right":

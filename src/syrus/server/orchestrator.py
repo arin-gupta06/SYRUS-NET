@@ -22,8 +22,8 @@ MAX_STEPS = 10
 STEP_TIMEOUT_S = {"exec.run": 60.0, "eera.task.submit": 100.0, "eera.mcp.call": 45.0}
 DEFAULT_STEP_TIMEOUT_S = 30.0
 IDEMPOTENT_CAPABILITIES = {
-    "system.info", "fs.list", "fs.read", "net.tcp_check", "net.wifi_info", "net.lan_devices",
-    "system.clipboard", "web.weather", "web.search", "eera.status",
+    "system.info", "fs.list", "fs.read", "fs.find", "net.tcp_check", "net.wifi_info", "net.lan_devices",
+    "pilot.ui.inspect", "system.clipboard", "web.weather", "web.search", "eera.status",
 }
 TERMINAL_STEP_STATES = {"succeeded", "failed", "denied", "skipped", "interrupted", "unknown", "cancelled"}
 TRANSIENT_ERROR_MARKERS = ("offline", "timed out", "dispatch failed", "disconnected")
