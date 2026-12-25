@@ -1,7 +1,7 @@
 # SYRUS-NET
 
 A private, policy-governed network of your own devices, coordinated by agents and (later) a specialized local LLM.
-Planning documents are in [`docs/`](docs/).
+Planning documents are in [`docs/`](docs/), operational procedures are in [`docs/OPERATOR_RUNBOOK.md`](docs/OPERATOR_RUNBOOK.md), and the v1.0.0 release summary is in [`docs/RELEASE_MEMO_v1.0.0.md`](docs/RELEASE_MEMO_v1.0.0.md).
 
 ## What exists today
 
@@ -22,7 +22,9 @@ Planning documents are in [`docs/`](docs/).
 | Planner benchmark (`syrus bench run` / `compare`) | `src/syrus/bench` | working |
 | WireGuard overlay (keys, IP allocation, peer add/remove, roaming) | `common/wireguard.py`, `server/overlay.py` | working; tested with a mock adapter, **not yet on a live tunnel** |
 | Standby failover (encrypted snapshot, verified import, promotion, epoch fencing) | `server/failover.py` | working |
-| Full QLoRA→GGUF pipeline | `training/` | not done yet |
+| Full QLoRA→GGUF pipeline | `training/` | dataset generator, benchmark leak check, offline validation & GGUF export script tested (`--validate-only`, `--dry-run`); **GPU training & GGUF export not yet run** |
+
+Verified test suite on Windows (`python -m pytest -q`): **214 passed, 2 skipped** (1 Linux-only permission test, 1 unprivileged Windows symlink test).
 
 ## Security model
 
