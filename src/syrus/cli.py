@@ -329,16 +329,31 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_voice(args: argparse.Namespace) -> int:
-    from .agent.voice_client import ConsoleSpeechInput, HandsFreeClient, WindowsSapiTTS
-    from .agent.voice_id import OwnerVoiceVerifier
+    from .agent.voice_client import (
+        ConsoleSpeechInput, HandsFreeClient, MicWhisperSpeechInput, WindowsSapiTTS, record_utterance,
+    )
+    from .agent.voice_id import ENROLL_LINES, OwnerVoiceVerifier, default_voice_dir
+
+    vdir = default_voice_dir()
+    vp = Path(args.voiceprint).expanduser() if args.voiceprint else vdir / "owner.npy"
+    vm = Path(args.voice_model).expanduser() if args.voice_model else vdir / "voxceleb_resnet34_LM.onnx"
+    verifier = OwnerVoiceVerifier(voiceprint_path=vp, model_path=vm)
+
+    if args.enroll_voice:
+        if not vm.is_file():
+            sys.exit(f"Missing ONNX speaker model at {vm}. Place voxceleb_resnet34_LM.onnx there first.")
+        clips = []
+        for idx, line in enumerate(ENROLL_LINES, 1):
+            print(f"[{idx}/{len(ENROLL_LINES)}] Speak now: \"{line}\"")
+            clips.append(record_utterance())
+        out = verifier.enroll_samples(clips, vp)
+        print(f"Saved owner voiceprint to {out}")
+        return 0
 
     c = Client(args)
-    verifier = OwnerVoiceVerifier(
-        voiceprint_path=Path(args.voiceprint).expanduser() if args.voiceprint else None,
-        model_path=Path(args.voice_model).expanduser() if args.voice_model else None,
-    )
-    hf = HandsFreeClient(c.http, dict(c.http.headers), ConsoleSpeechInput(), WindowsSapiTTS(), voice_id=verifier)
-    print("SYRUS hands-free voice loop ready (Ctrl+C to exit).")
+    speech_in: Any = MicWhisperSpeechInput(model_size=args.whisper_model) if args.mic else ConsoleSpeechInput()
+    hf = HandsFreeClient(c.http, dict(c.http.headers), speech_in, WindowsSapiTTS(), voice_id=verifier)
+    print(f"SYRUS hands-free voice loop ready ({'mic' if args.mic else 'console'}, Ctrl+C to exit).")
     while True:
         try:
             hf.run_turn()
@@ -501,6 +516,9 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--ca", default=None)
     v.add_argument("--voiceprint", default=None, help="optional owner.npy speaker embedding")
     v.add_argument("--voice-model", default=None, help="optional WeSpeaker ONNX model path")
+    v.add_argument("--mic", action="store_true", help="use live microphone capture + faster-whisper STT")
+    v.add_argument("--whisper-model", default="base.en", help="faster-whisper model size (default: base.en)")
+    v.add_argument("--enroll-voice", action="store_true", help="record 3 phrases to enroll owner.npy Voice ID")
     v.set_defaults(fn=cmd_voice)
 
     args = p.parse_args(argv)

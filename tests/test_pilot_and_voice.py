@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from syrus.agent.host import HostAdapter, HostError
-from syrus.agent.voice_client import HandsFreeClient
+from syrus.agent.voice_client import HandsFreeClient, MicWhisperSpeechInput
 from syrus.agent.voice_id import OwnerVoiceVerifier, cosine_similarity
 from syrus.common import crypto
 from syrus.common.security import is_sensitive_path
@@ -174,3 +174,27 @@ def test_hands_free_client_asks_plain_prompt_before_proceeding(data_dir: Path):
         assert res["action"] == "deny" and res["approved"] is False
         assert any("Attention needed" in s and "hostname" in s for s in out.spoken)
         assert any("Denied" in s for s in out.spoken)
+
+
+def test_mic_whisper_input_and_voice_enrollment_errors(monkeypatch, tmp_path: Path):
+    import syrus.agent.voice_client as vc
+
+    class _Seg:
+        def __init__(self, text: str):
+            self.text = text
+
+    class _FakeModel:
+        def transcribe(self, audio, beam_size=1, vad_filter=True):
+            return [_Seg("check laptop status")], None
+
+    fake_audio = [0.1] * 1600
+    monkeypatch.setattr(vc, "record_utterance", lambda *a, **kw: fake_audio)
+    mic = MicWhisperSpeechInput()
+    mic._model = _FakeModel()
+    text, audio = mic.listen()
+    assert text == "check laptop status"
+    assert audio == fake_audio
+
+    v = OwnerVoiceVerifier(model_path=tmp_path / "missing.onnx")
+    with pytest.raises(FileNotFoundError):
+        v.embed_audio(fake_audio)

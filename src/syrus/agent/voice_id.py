@@ -57,6 +57,17 @@ def extract_fbank(audio: Any, sample_rate: int = SAMPLE_RATE) -> Any:
     return feats.astype(np.float32)
 
 
+def default_voice_dir() -> Path:
+    return Path.home() / ".syrus" / "voice"
+
+
+ENROLL_LINES = (
+    "Syrus, check the status of my devices.",
+    "Syrus, list the files in my workspace.",
+    "Syrus, explain the pending approval before running it.",
+)
+
+
 class OwnerVoiceVerifier:
     """Verifies spoken audio against a local enrolled owner voiceprint."""
 
@@ -107,4 +118,34 @@ class OwnerVoiceVerifier:
         inp_name = self._session.get_inputs()[0].name
         emb = self._session.run(None, {inp_name: feats[None, :, :]})[0][0]
         return self.verify_embedding(emb.astype(float).tolist())
+
+    def embed_audio(self, audio: Any, sample_rate: int = SAMPLE_RATE) -> list[float]:
+        """Extract a normalized speaker embedding from ``audio`` using the ONNX model."""
+        if not self.model_path or not self.model_path.is_file():
+            raise FileNotFoundError(f"ONNX voice model not found at {self.model_path}")
+        import onnxruntime as ort  # type: ignore[import-not-found]
+
+        if self._session is None:
+            self._session = ort.InferenceSession(str(self.model_path), providers=["CPUExecutionProvider"])
+        feats = extract_fbank(audio, sample_rate)
+        inp_name = self._session.get_inputs()[0].name
+        emb = self._session.run(None, {inp_name: feats[None, :, :]})[0][0].astype(float).tolist()
+        norm = math.sqrt(sum(x * x for x in emb)) or 1.0
+        return [x / norm for x in emb]
+
+    def enroll_samples(self, clips: list[Any], output_path: Path, sample_rate: int = SAMPLE_RATE) -> Path:
+        """Average embeddings from spoken clips and save an owner voiceprint (``owner.npy``)."""
+        if not clips:
+            raise ValueError("at least one audio clip is required for enrollment")
+        import numpy as np
+
+        embeddings = [self.embed_audio(c, sample_rate) for c in clips]
+        avg = np.mean(np.asarray(embeddings, dtype=np.float32), axis=0)
+        norm = float(np.linalg.norm(avg)) or 1.0
+        avg = (avg / norm).astype(np.float32)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(str(output_path), avg)
+        self._owner = avg.astype(float).tolist()
+        self.voiceprint_path = output_path
+        return output_path
 

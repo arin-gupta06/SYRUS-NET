@@ -33,6 +33,89 @@ class ConsoleSpeechInput:
         return text, None
 
 
+def record_utterance(
+    sample_rate: int = 16000,
+    *,
+    energy_threshold: float = 0.015,
+    silence_s: float = 1.2,
+    max_record_s: float = 15.0,
+    max_wait_s: float = 20.0,
+) -> Any:
+    """Record a single spoken utterance from the default microphone using energy VAD."""
+    try:
+        import numpy as np
+        import sounddevice as sd  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "Microphone capture requires 'sounddevice' and 'numpy'. "
+            "Install optional voice extras: pip install -e '.[voice]'"
+        ) from exc
+
+    block = int(sample_rate * 0.1)  # 100 ms frames
+    chunks: list[Any] = []
+    started = False
+    silent_blocks = 0
+    max_silent = max(1, int(silence_s / 0.1))
+    deadline = time.monotonic() + max_wait_s
+    record_deadline = None
+
+    with sd.InputStream(samplerate=sample_rate, channels=1, dtype="float32", blocksize=block) as stream:
+        while time.monotonic() < deadline:
+            data, _ = stream.read(block)
+            frame = data[:, 0].copy()
+            rms = float(np.sqrt(np.mean(frame * frame)))
+            if not started:
+                if rms >= energy_threshold:
+                    started = True
+                    record_deadline = time.monotonic() + max_record_s
+                    chunks.append(frame)
+            else:
+                chunks.append(frame)
+                if rms < energy_threshold:
+                    silent_blocks += 1
+                    if silent_blocks >= max_silent:
+                        break
+                else:
+                    silent_blocks = 0
+                if record_deadline is not None and time.monotonic() >= record_deadline:
+                    break
+
+    if not chunks:
+        return np.zeros((0,), dtype=np.float32)
+    return np.concatenate(chunks)
+
+
+class MicWhisperSpeechInput:
+    """Live microphone capture + local faster-whisper speech-to-text."""
+
+    def __init__(self, model_size: str = "base.en", device: str = "cpu", compute_type: str = "int8"):
+        self.model_size = model_size
+        self.device = device
+        self.compute_type = compute_type
+        self._model: Any = None
+
+    def _get_model(self) -> Any:
+        if self._model is None:
+            try:
+                from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Local STT requires 'faster-whisper'. "
+                    "Install optional voice extras: pip install -e '.[voice]'"
+                ) from exc
+            self._model = WhisperModel(self.model_size, device=self.device, compute_type=self.compute_type)
+        return self._model
+
+    def listen(self) -> tuple[str, Any | None]:
+        audio = record_utterance()
+        if len(audio) == 0:
+            return "", None
+        model = self._get_model()
+        segments, _ = model.transcribe(audio, beam_size=1, vad_filter=True)
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+        return text, audio
+
+
 class WindowsSapiTTS:
     """Zero-dependency Windows SAPI speech output (falls back to print elsewhere)."""
 
