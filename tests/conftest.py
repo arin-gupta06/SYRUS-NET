@@ -20,7 +20,8 @@ class FakePlanner:
         self.responses = list(responses or [])
         self.calls: list[dict[str, Any]] = []
 
-    async def plan(self, intent: str, devices: list[dict[str, Any]], feedback: str | None = None,
+    async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any],
+                   feedback: str | None = None,
                    previous_plan: dict[str, Any] | None = None,
                    observations: str | None = None) -> dict[str, Any]:
         call = {"intent": intent, "devices": devices, "feedback": feedback,
