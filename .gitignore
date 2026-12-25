@@ -34,3 +34,6 @@ training/reports/
 training/data/train.jsonl
 training/data/eval.jsonl
 training/data/manifest.json
+# Electron desktop build artifacts
+desktop/node_modules/
+desktop/dist/

@@ -1,0 +1,21 @@
+{
+  "name": "syrus-net-desktop",
+  "version": "1.0.0",
+  "description": "SYRUS-NET native desktop command HUD (Electron shell over local control plane)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder"
+  },
+  "devDependencies": {
+    "electron": "^35.0.0"
+  },
+  "build": {
+    "appId": "com.syrusnet.desktop",
+    "productName": "SYRUS-NET",
+    "win": {
+      "target": "nsis"
+    }
+  }
+}
+

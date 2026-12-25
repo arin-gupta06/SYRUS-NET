@@ -362,6 +362,23 @@ def cmd_voice(args: argparse.Namespace) -> int:
             return 0
 
 
+def cmd_desktop(args: argparse.Namespace) -> int:
+    import shutil
+    import subprocess
+
+    desktop_dir = Path(__file__).resolve().parents[2] / "desktop"
+    if not (desktop_dir / "package.json").is_file():
+        sys.exit(f"Desktop shell not found at {desktop_dir}")
+    if not (desktop_dir / "node_modules").exists():
+        sys.exit(f"Run 'npm install' inside {desktop_dir} first, then re-run 'syrus desktop'.")
+    npm = shutil.which("npm.cmd" if sys.platform == "win32" else "npm")
+    if npm is None:
+        sys.exit("npm not found on PATH. Install Node.js to run the desktop shell.")
+    env = os.environ.copy()
+    env["SYRUS_DATA_DIR"] = str(Path(args.data_dir))
+    return subprocess.call([npm, "start"], cwd=str(desktop_dir), env=env)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="syrus", description="SYRUS-NET private device network")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -520,6 +537,10 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--whisper-model", default="base.en", help="faster-whisper model size (default: base.en)")
     v.add_argument("--enroll-voice", action="store_true", help="record 3 phrases to enroll owner.npy Voice ID")
     v.set_defaults(fn=cmd_voice)
+
+    d = sub.add_parser("desktop", help="launch the native SYRUS-NET Electron desktop app")
+    d.add_argument("--data-dir", default=str(default_data_dir()))
+    d.set_defaults(fn=cmd_desktop)
 
     args = p.parse_args(argv)
     return args.fn(args)
