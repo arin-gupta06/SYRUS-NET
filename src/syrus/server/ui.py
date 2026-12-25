@@ -338,12 +338,15 @@ function speak(text){
 }
 
 $('signin').onclick=async()=>{
+  $('loginError').textContent='';
   try{
-    const r=await fetch('/v1/session',{method:'POST',headers:{'Authorization':'Bearer '+$('token').value,'Content-Type':'application/json'},body:'{}'});
-    if(!r.ok) throw new Error('sign-in failed: '+r.status);
+    const tok=$('token').value.trim();
+    const r=await fetch('/v1/session',{method:'POST',headers:{'Authorization':'Bearer '+tok,'Content-Type':'application/json'},body:'{}'});
+    if(!r.ok) throw new Error('sign-in failed: '+r.status+' (check admin_token)');
     csrf=(await r.json()).csrf; $('token').value=''; showHud(); await loadAll(); timer=setInterval(loadAll,2000);
   }catch(e){$('loginError').textContent=e.message}
 };
+$('token').onkeydown=e=>{if(e.key==='Enter')$('signin').click()};
 $('logout').onclick=async()=>{try{await api('/v1/session/logout',{method:'POST',body:'{}'})}catch(e){}csrf=null;showLogin()};
 $('openOps').onclick=()=>$('opsDrawer').classList.remove('hidden');
 $('closeOps').onclick=()=>$('opsDrawer').classList.add('hidden');
@@ -561,8 +564,8 @@ document.addEventListener('click',async e=>{
   frame();
 })();
 
-// Check existing session cookie on page load; falls back to showLogin() on 401.
-loadAll().then(ok=>{if(ok){showHud();timer=setInterval(loadAll,2000)}else{showLogin()}});
+// Check existing session cookie on page load with a single lightweight call.
+api('/v1/devices').then(()=>loadAll()).then(ok=>{if(ok){showHud();timer=setInterval(loadAll,2000)}}).catch(()=>{showLogin()});
 </script>
 </body>
 </html>"""

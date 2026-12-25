@@ -207,6 +207,8 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         supplied = (authorization or "").removeprefix("Bearer ").strip()
         if supplied and secrets.compare_digest(supplied.encode(), admin_token.encode()):
             return
+        if request.url.path == "/v1/session":
+            raise HTTPException(401, "invalid admin token")
         sid = request.cookies.get(SESSION_COOKIE)
         session = lookup_session(sid) if sid else None
         if session is None:
