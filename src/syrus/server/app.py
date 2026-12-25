@@ -17,6 +17,7 @@ from ..common.capabilities import CATALOG, catalog_for_prompt
 from ..common.security import secure_path
 from .consent import ConstraintError, validate_constraints
 from .db import Database
+from .goals import GoalEngine, GoalError
 from .hub import Hub, sanitize_capabilities
 from .models import HttpOllamaClient, ModelBroker, ModelRegistry
 from ..common.wireguard import OverlayError, WireGuardAdapter, validate_public_key
@@ -24,8 +25,10 @@ from .orchestrator import Orchestrator, PlannerLike
 from .overlay import Overlay
 from .planner import Planner
 from .policy import PolicyEngine
+from .proactive import ProactiveEngine, ProactiveError
 from .ui import SESSION_COOKIE, add_ui, lookup_session
-from .world import WorldError, WorldModel
+from .voice import VoicePermitError, VoicePermitService
+from .world import EventBus, WorldError, WorldModel
 
 ENROLL_PURPOSE = "syrus-enroll"
 MAX_TOKEN_TTL_S = 24 * 3600
@@ -154,6 +157,10 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
                         max_attempts=int(cfg.get("max_attempts", 3)),
                         max_target_concurrency=int(cfg.get("max_target_concurrency", 1)),
                         world=world)
+    bus = EventBus(world)
+    goals = GoalEngine(db, orch, world=world)
+    proactive = ProactiveEngine(db, orch, bus, goals=goals)
+    voice = VoicePermitService(db, orch)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -170,13 +177,15 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         world.record_event("server.started", "system:control", {"recovered_tasks": recovered},
                            source="system", sensitivity="internal")
         yield
+        proactive.close()
         await orch.shutdown()
         db.audit("server", "server.stopped", {})
         db.close()
 
     app = FastAPI(title="SYRUS-NET control plane", version="0.1.0", lifespan=lifespan)
     app.state.db, app.state.hub, app.state.orch = db, hub, orch
-    app.state.world = world
+    app.state.world, app.state.bus = world, bus
+    app.state.goals, app.state.proactive, app.state.voice = goals, proactive, voice
 
     @app.middleware("http")
     async def standby_is_read_only(request: Request, call_next):
@@ -536,6 +545,20 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     async def approvals(status: str | None = "pending"):
         return db.list_approvals(None if status == "all" else status)
 
+    @app.post("/v1/approvals/{approval_id}/signed-approve", dependencies=[Depends(admin)])
+    async def signed_approve(approval_id: str, body: dict[str, Any]):
+        try:
+            return voice.verify_signed_permit(
+                approval_id,
+                device_id=str(body.get("device_id", "")),
+                nonce=str(body.get("nonce", "")),
+                plan_hash=str(body.get("plan_hash", "")),
+                expires_at=float(body.get("expires_at", 0)),
+                signature=str(body.get("signature", "")),
+            )
+        except VoicePermitError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post("/v1/approvals/{approval_id}/{verb}", dependencies=[Depends(admin)])
     async def decide(approval_id: str, verb: str):
         if verb not in ("approve", "deny"):
@@ -543,6 +566,134 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         if not orch.decide(approval_id, verb == "approve"):
             raise HTTPException(404, "no pending approval with that id")
         return {"ok": True}
+
+    # ------------------------------------------------------------- goal engine
+    @app.post("/v1/goals", dependencies=[Depends(admin)])
+    async def create_goal(body: dict[str, Any]):
+        try:
+            return goals.create_goal(
+                str(body.get("objective", "")),
+                autonomy=str(body.get("autonomy", "bounded")),
+                max_tasks=int(body.get("max_tasks", 5)),
+                max_steps=int(body.get("max_steps", 15)),
+                acceptance=body.get("acceptance"),
+                auto_start=bool(body.get("auto_start", True)),
+            )
+        except GoalError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/v1/goals", dependencies=[Depends(admin)])
+    async def list_goals(status: str | None = None):
+        return db.list_goals(status=status)
+
+    @app.get("/v1/goals/{goal_id}", dependencies=[Depends(admin)])
+    async def get_goal(goal_id: str):
+        try:
+            return goals.sync_goal(goal_id)
+        except GoalError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/v1/goals/{goal_id}/advance", dependencies=[Depends(admin)])
+    async def advance_goal(goal_id: str, body: dict[str, Any] | None = None):
+        try:
+            return goals.advance_goal(goal_id, (body or {}).get("intent"))
+        except GoalError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/goals/{goal_id}/pause", dependencies=[Depends(admin)])
+    async def pause_goal(goal_id: str):
+        try:
+            return goals.pause_goal(goal_id)
+        except GoalError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/goals/{goal_id}/resume", dependencies=[Depends(admin)])
+    async def resume_goal(goal_id: str):
+        try:
+            return goals.resume_goal(goal_id)
+        except GoalError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/goals/{goal_id}/cancel", dependencies=[Depends(admin)])
+    async def cancel_goal(goal_id: str):
+        try:
+            return goals.cancel_goal(goal_id)
+        except GoalError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/admin/emergency-stop", dependencies=[Depends(admin)])
+    async def emergency_stop():
+        return goals.stop_all()
+
+    @app.post("/v1/admin/emergency-stop/clear", dependencies=[Depends(admin)])
+    async def clear_emergency_stop():
+        return goals.clear_emergency_stop()
+
+    # ------------------------------------------------------ proactive triggers
+    @app.post("/v1/proactive/triggers", dependencies=[Depends(admin)])
+    async def create_trigger(body: dict[str, Any]):
+        try:
+            return proactive.create_trigger(
+                name=str(body.get("name", "")),
+                event_type=str(body.get("event_type", "")),
+                intent_template=str(body.get("intent_template", "")),
+                subject_pattern=str(body.get("subject_pattern", "*")),
+                cooldown_s=int(body.get("cooldown_s", 60)),
+                max_fires=body.get("max_fires"),
+                enabled=bool(body.get("enabled", True)),
+            )
+        except ProactiveError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/v1/proactive/triggers", dependencies=[Depends(admin)])
+    async def list_triggers():
+        return db.list_triggers()
+
+    @app.post("/v1/proactive/triggers/{trigger_id}/dry-run", dependencies=[Depends(admin)])
+    async def dry_run_trigger(trigger_id: str, body: dict[str, Any]):
+        try:
+            return proactive.dry_run(trigger_id, body)
+        except ProactiveError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.delete("/v1/proactive/triggers/{trigger_id}", dependencies=[Depends(admin)])
+    async def delete_trigger(trigger_id: str):
+        if not db.delete_trigger(trigger_id):
+            raise HTTPException(404, "unknown trigger")
+        return {"deleted": True}
+
+    @app.post("/v1/world/events", dependencies=[Depends(admin)], status_code=201)
+    async def publish_world_event(body: dict[str, Any]):
+        try:
+            return bus.publish(
+                str(body.get("type", "")),
+                str(body.get("subject", "")),
+                body.get("data") or {},
+                source=str(body.get("source", "owner")),
+                sensitivity=str(body.get("sensitivity", "internal")),
+            )
+        except WorldError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    # ----------------------------------------------------------- voice permits
+    @app.post("/v1/voice/challenges", dependencies=[Depends(admin)])
+    async def issue_voice_challenge(body: dict[str, Any]):
+        try:
+            return voice.issue_challenge(str(body.get("approval_id", "")), ttl_s=int(body.get("ttl_s", 60)))
+        except VoicePermitError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/voice/permits", dependencies=[Depends(admin)])
+    async def submit_voice_permit(body: dict[str, Any]):
+        try:
+            return voice.submit_transcript(
+                str(body.get("challenge_id", "")),
+                str(body.get("transcript", "")),
+                nonce=str(body.get("nonce", "")),
+                require_biometric_for_high_risk=bool(body.get("require_biometric_for_high_risk", True)),
+            )
+        except VoicePermitError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.get("/v1/audit", dependencies=[Depends(admin)])
     async def audit(limit: int = 100):

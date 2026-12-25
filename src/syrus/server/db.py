@@ -83,6 +83,12 @@ CREATE TABLE IF NOT EXISTS overlay_peers(
   device_id TEXT PRIMARY KEY, public_key TEXT UNIQUE NOT NULL, address TEXT UNIQUE NOT NULL,
   status TEXT NOT NULL DEFAULT 'active', created_at REAL NOT NULL, revoked_at REAL);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+CREATE TABLE IF NOT EXISTS proactive_triggers(
+  id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, event_type TEXT NOT NULL,
+  subject_pattern TEXT NOT NULL DEFAULT '*', intent_template TEXT NOT NULL,
+  cooldown_s INTEGER NOT NULL DEFAULT 60, max_fires INTEGER,
+  fires INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
+  last_fired_at REAL, created_at REAL NOT NULL);
 """
 
 GENESIS = "0" * 64
@@ -657,3 +663,35 @@ class Database:
 
     def revoke_agent(self, agent_id: str) -> bool:
         return self._exec("UPDATE agents SET status='revoked' WHERE id=? AND status='active'", (agent_id,)) > 0
+
+    # ------------------------------------------------------- proactive triggers
+    def save_trigger(self, trigger: dict[str, Any]) -> None:
+        self._exec(
+            "INSERT INTO proactive_triggers(id,name,event_type,subject_pattern,intent_template,"
+            "cooldown_s,max_fires,fires,enabled,last_fired_at,created_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "event_type=excluded.event_type,subject_pattern=excluded.subject_pattern,"
+            "intent_template=excluded.intent_template,cooldown_s=excluded.cooldown_s,"
+            "max_fires=excluded.max_fires,fires=excluded.fires,enabled=excluded.enabled,"
+            "last_fired_at=excluded.last_fired_at",
+            (trigger["id"], trigger["name"], trigger["event_type"], trigger.get("subject_pattern", "*"),
+             trigger["intent_template"], int(trigger.get("cooldown_s", 60)), trigger.get("max_fires"),
+             int(trigger.get("fires", 0)), 1 if trigger.get("enabled", True) else 0,
+             trigger.get("last_fired_at"), trigger["created_at"]))
+
+    def _trigger(self, row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        row["enabled"] = bool(row["enabled"])
+        return row
+
+    def get_trigger(self, trigger_id: str) -> dict[str, Any] | None:
+        return self._trigger(self._one("SELECT * FROM proactive_triggers WHERE id=?", (trigger_id,)))
+
+    def list_triggers(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        sql = ("SELECT * FROM proactive_triggers WHERE enabled=1 ORDER BY created_at"
+               if enabled_only else "SELECT * FROM proactive_triggers ORDER BY created_at")
+        return [self._trigger(r) for r in self._all(sql)]  # type: ignore[misc]
+
+    def delete_trigger(self, trigger_id: str) -> bool:
+        return self._exec("DELETE FROM proactive_triggers WHERE id=?", (trigger_id,)) > 0

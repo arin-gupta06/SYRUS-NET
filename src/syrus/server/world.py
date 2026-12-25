@@ -174,7 +174,8 @@ class EventBus:
         self._lock = threading.RLock()
 
     def subscribe(self, event_type: str, callback: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
-        _validate_token(event_type, "event_type")
+        if event_type != "*":
+            _validate_token(event_type, "event_type")
         with self._lock:
             self._subscribers.setdefault(event_type, []).append(callback)
 
