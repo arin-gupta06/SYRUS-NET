@@ -35,3 +35,6 @@ syrus = ["policy.default.yaml", "models.default.json"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+
+[tool.pyrefly]
+search-path = ["src", "tests"]
