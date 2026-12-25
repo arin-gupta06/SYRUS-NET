@@ -448,7 +448,8 @@ async function loadAll(){
     $('approvals').innerHTML=approvals.length?approvals.map(a=>`<div style="margin-bottom:8px"><b>${esc(a.capability)}</b> on ${esc(a.device_id)} <div class="small muted">${esc(a.plain_prompt||'')}</div><div class="row" style="margin-top:4px"><button data-approve="${esc(a.id)}">Approve</button><button class="danger" data-deny="${esc(a.id)}">Deny</button></div></div>`).join(''):'<span class="muted small">None</span>';
     $('grants').innerHTML=table(grants,[['Subject',g=>g.subject_type+': '+g.subject_id],['Capability',g=>g.capability],['Purpose',g=>g.purpose],['Uses',g=>g.uses+(g.max_uses?' / '+g.max_uses:'')]],g=>`<button class="danger" data-grant-revoke="${esc(g.id)}">Revoke</button>`);
     $('tasks').innerHTML=table(tasks.slice(0,20),[['ID',t=>t.id],['Status',t=>t.status],['Intent',t=>t.intent],['Steps',t=>(t.steps||[]).map(s=>s.capability+': '+s.status).join(', ')]],t=>!t.finished_at?`<button class="danger" data-cancel="${esc(t.id)}">Cancel</button>`:`<button data-attempts="${esc(t.id)}">Attempts</button>`);
-  }catch(e){}
+    return true;
+  }catch(e){return false}
 }
 
 document.addEventListener('click',async e=>{
@@ -559,6 +560,9 @@ document.addEventListener('click',async e=>{
   }
   frame();
 })();
+
+// Check existing session cookie on page load; falls back to showLogin() on 401.
+loadAll().then(ok=>{if(ok){showHud();timer=setInterval(loadAll,2000)}else{showLogin()}});
 </script>
 </body>
 </html>"""
