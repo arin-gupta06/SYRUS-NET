@@ -293,7 +293,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:10px;letter-spacing:.08
 
 <script>
 let csrf=null, timer=null, ttsEnabled=true, coreMode='observing', speakLevel=0, isSpeaking=false;
-let watchedTaskId=null, lastSpokenApprovalId=null;
+let watchedTaskId=null, lastSpokenApprovalId=null, pendingVoiceChallenge=null;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -332,12 +332,12 @@ function pickVoice(){
 }
 if('speechSynthesis' in window){window.speechSynthesis.onvoiceschanged=()=>{pickVoice()}}
 
-function speak(text){
-  if(!text)return;
+function speak(text,onDone){
+  if(!text){if(onDone)onDone();return;}
   $('coreSpeech').textContent=text;
   if(!ttsEnabled||!('speechSynthesis' in window)){
     isSpeaking=true;setCoreState('speaking',text);
-    setTimeout(()=>{isSpeaking=false;setCoreState('observing')},Math.min(4000,Math.max(1200,text.length*45)));
+    setTimeout(()=>{isSpeaking=false;setCoreState('observing');if(onDone)onDone()},Math.min(4000,Math.max(1200,text.length*45)));
     return;
   }
   try{
@@ -348,10 +348,10 @@ function speak(text){
     u.rate=0.96;u.pitch=0.92;
     u.onstart=()=>{isSpeaking=true;setCoreState('speaking',text)};
     u.onboundary=()=>{speakLevel=0.95};
-    u.onend=()=>{isSpeaking=false;speakLevel=0;setCoreState('observing')};
-    u.onerror=()=>{isSpeaking=false;speakLevel=0;setCoreState('observing')};
+    u.onend=()=>{isSpeaking=false;speakLevel=0;setCoreState('observing');if(onDone)onDone()};
+    u.onerror=()=>{isSpeaking=false;speakLevel=0;setCoreState('observing');if(onDone)onDone()};
     window.speechSynthesis.speak(u);
-  }catch(e){isSpeaking=false}
+  }catch(e){isSpeaking=false;if(onDone)onDone()}
 }
 
 $('signin').onclick=async()=>{
@@ -386,15 +386,36 @@ $('sendAsk').onclick=()=>submitNaturalIntent($('askInput').value);
 $('askInput').onkeydown=e=>{if(e.key==='Enter')submitNaturalIntent($('askInput').value)};
 
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let speechRec=null;
 if(SR){
-  const rec=new SR(); rec.lang='en-US'; rec.interimResults=false;
-  rec.onstart=()=>{$('micBtn').classList.add('active');setCoreState('listening','Listening…')};
-  rec.onend=()=>{$('micBtn').classList.remove('active');if(coreMode==='listening')setCoreState('observing')};
-  rec.onresult=e=>{const text=e.results[0][0].transcript;submitNaturalIntent(text)};
-  $('micBtn').onclick=()=>{try{rec.start()}catch(e){}};
+  speechRec=new SR(); speechRec.lang='en-US'; speechRec.interimResults=false;
+  speechRec.onstart=()=>{$('micBtn').classList.add('active');setCoreState('listening','Listening…')};
+  speechRec.onend=()=>{$('micBtn').classList.remove('active');if(coreMode==='listening')setCoreState('observing')};
+  speechRec.onresult=async e=>{
+    const text=e.results[0][0].transcript;
+    if(pendingVoiceChallenge){
+      await submitVoicePermitReply(text);
+    }else{
+      await submitNaturalIntent(text);
+    }
+  };
+  $('micBtn').onclick=()=>{try{speechRec.start()}catch(e){}};
 }else{
   $('micBtn').title='Browser SpeechRecognition unavailable (use syrus voice --mic)';
   $('micBtn').onclick=()=>speak('Use syrus voice --mic in your terminal for Whisper microphone capture.');
+}
+
+async function submitVoicePermitReply(text){
+  const ch=pendingVoiceChallenge; if(!ch)return;
+  try{
+    const res=await api('/v1/voice/permits',{method:'POST',body:JSON.stringify({
+      challenge_id:ch.challenge_id,nonce:ch.nonce,transcript:text,require_biometric_for_high_risk:false
+    })});
+    if(res.action==='explain'){speak(res.explanation||'');return;}
+    pendingVoiceChallenge=null;
+    speak(res.approved?'Approved. Continuing.':'Denied.');
+    await loadAll();
+  }catch(e){speak('Could not process voice permit: '+e.message)}
 }
 
 $('runTask').onclick=async()=>{
@@ -450,8 +471,16 @@ async function loadAll(){
       const promptText=a.plain_prompt||`${a.capability} on ${a.device_id} (${a.risk} risk)`;
       $('approvalOverlay').classList.remove('hidden');
       $('approvalOverlay').innerHTML=`<div class="title">Permit Required · ${esc(a.risk)} risk</div><div style="margin-bottom:10px">${esc(promptText)}</div><div class="row"><button class="primary" data-approve="${esc(a.id)}">Approve</button><button class="danger" data-deny="${esc(a.id)}">Deny</button></div>`;
-      if(lastSpokenApprovalId!==a.id){lastSpokenApprovalId=a.id;setCoreState('attention',promptText);speak(promptText)}
+      if(lastSpokenApprovalId!==a.id){
+        lastSpokenApprovalId=a.id;
+        setCoreState('attention',promptText);
+        api('/v1/voice/challenges',{method:'POST',body:JSON.stringify({approval_id:a.id})})
+          .then(ch=>{pendingVoiceChallenge=ch})
+          .catch(()=>{pendingVoiceChallenge=null});
+        speak(promptText,()=>{if(speechRec&&pendingVoiceChallenge){try{speechRec.start()}catch(e){}}});
+      }
     }else{
+      pendingVoiceChallenge=null;
       $('approvalOverlay').classList.add('hidden');
       if(watchedTaskId){
         const wt=tasks.find(t=>t.id===watchedTaskId);
