@@ -94,7 +94,7 @@ def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
            "control_public_key": resp["control_public_key"], "roots": roots, "commands": commands}
     bundle = resp.get("overlay")
     if overlay:
-        if not isinstance(bundle, dict):
+        if not isinstance(bundle, dict) or wg_private is None:
             raise EnrollmentError("control plane did not return overlay settings")
         conf = agent_dir / f"{bundle['interface']}.conf"
         wireguard.write_config(conf, wireguard.render_client_config(
@@ -392,7 +392,8 @@ class Agent:
                 record = self.replay.lookup(job_id)
         ok: bool | None = None
         error: str | None = None
-        result = result_sig = None
+        result: dict[str, Any] | None = None
+        result_sig: str | None = None
         if record is None:
             # The tombstone could not be stored, or the journal's history is incomplete:
             # refuse to claim "not received" because that would allow a second run.
@@ -404,7 +405,9 @@ class Agent:
             state = "running" if job_id in self._running else "interrupted"
         else:
             state = "done"
-            result, result_sig = record.get("result"), record.get("sig")
+            raw_res = record.get("result")
+            result = raw_res if isinstance(raw_res, dict) else None
+            result_sig = record.get("sig")
             ok = bool(result["ok"]) if result else bool(record.get("ok"))
             error = result["error"] if result else record.get("error")
         status = {"purpose": JOB_STATUS_PURPOSE, "job_id": job_id, "device_id": self.device_id,
