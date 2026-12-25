@@ -100,8 +100,18 @@ class Orchestrator:
         return {"devices": devices, "agents": agents}
 
     def submit_intent(self, intent: str, budget: dict[str, Any] | None = None,
-                      source_taint: str = "model") -> dict[str, Any]:
+                      source_taint: str = "model",
+                      context: list[dict[str, str]] | None = None) -> dict[str, Any]:
         task = self._new_task("intent", intent, budget, source_taint)
+        if context:
+            safe_ctx = [
+                {"role": "assistant" if m.get("role") == "assistant" else "user",
+                 "content": str(m.get("content", ""))[:400]}
+                for m in context[-6:] if isinstance(m, dict) and m.get("content")
+            ]
+            if safe_ctx:
+                task["context"] = safe_ctx
+                self.db.save_task(task)
         self.db.audit("user", "task.submitted", {"task_id": task["id"], "intent": intent,
                                                   "source_taint": source_taint})
         self._spawn(self._guard(task, self._run_intent(task)), task["id"])
@@ -457,9 +467,13 @@ class Orchestrator:
         if timeout <= 0:
             raise PlannerError(f"task exceeded its {task['budget']['max_duration_s']}s time budget")
         kwargs: dict[str, Any] = {"observations": observations} if observations else {}
+        intent = task["intent"]
+        if task.get("context") and not observations:
+            ctx_lines = "\n".join(f"{m['role']}: {m['content']}" for m in task["context"])
+            intent = f"Recent conversation:\n{ctx_lines}\n\nCurrent request: {intent}"
         try:
             return await asyncio.wait_for(
-                self.planner.plan(task["intent"], self.registry_view(), feedback, previous_plan,
+                self.planner.plan(intent, self.registry_view(), feedback, previous_plan,
                                   **kwargs), timeout)
         except asyncio.TimeoutError as exc:
             raise PlannerError(f"planner did not answer within {timeout:.0f}s") from exc

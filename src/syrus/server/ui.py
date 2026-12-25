@@ -293,7 +293,7 @@ th{color:var(--muted);text-transform:uppercase;font-size:10px;letter-spacing:.08
 
 <script>
 let csrf=null, timer=null, ttsEnabled=true, coreMode='observing', speakLevel=0, isSpeaking=false;
-let watchedTaskId=null, lastSpokenApprovalId=null, pendingVoiceChallenge=null;
+let watchedTaskId=null, lastSpokenApprovalId=null, pendingVoiceChallenge=null, chatHistory=[];
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
@@ -372,12 +372,45 @@ $('verifyBtn').onclick=async()=>{const r=await api('/v1/audit/verify');$('auditR
 $('emergencyStop').onclick=async()=>{if(confirm('Trigger emergency stop for all active goals and tasks?')){await api('/v1/admin/emergency-stop',{method:'POST',body:'{}'});speak('Emergency stop engaged. All active goals halted.');await loadAll()}};
 $('newGoalBtn').onclick=async()=>{const obj=prompt('New bounded objective:');if(!obj)return;await api('/v1/goals',{method:'POST',body:JSON.stringify({objective:obj,autonomy:'bounded'})});speak('Objective registered.');await loadAll()};
 
+function pushHistory(role,content){
+  if(!content)return;
+  chatHistory.push({role,content:String(content).slice(0,380)});
+  if(chatHistory.length>6)chatHistory=chatHistory.slice(-6);
+}
+
+function summarizeTaskResult(t){
+  if(t.clarification)return t.clarification;
+  if(t.status!=='completed')return `Task ${t.status}: ${t.error||'stopped'}`;
+  const parts=[];
+  for(const s of (t.steps||[])){
+    const r=s.result; if(!r)continue;
+    if(s.capability==='net.wifi_info'){
+      const w=r.wifi||{};
+      const ifs=(r.interfaces||[]).filter(i=>i.ipv4&&i.ipv4.length).map(i=>`${i.name}: ${i.ipv4[0]}`).slice(0,3).join(', ');
+      parts.push(w.connected?`Wi-Fi connected to ${w.ssid||'network'} (${w.signal||'good signal'})${ifs?'. Interfaces: '+ifs:''}`:`Wi-Fi disconnected.${ifs?' Interfaces: '+ifs:''}`);
+    }else if(s.capability==='net.lan_devices'){
+      const ips=(r.devices||[]).slice(0,5).map(d=>d.ip).join(', ');
+      parts.push(`Found ${r.count||0} LAN devices${ips?': '+ips:''}.`);
+    }else if(s.capability==='system.info'){
+      parts.push(`${r.hostname||s.device}: ${r.cpu_count||'?'} CPUs at ${r.cpu_percent??'?'}%, ${r.memory_available_mb??'?'} MB free RAM, ${r.disk_free_gb??'?'} GB free disk.`);
+    }else if(s.capability==='fs.list'){
+      parts.push(`Listed ${(r.entries||[]).length} items in ${r.path||'folder'}.`);
+    }else if(s.capability==='fs.read'){
+      parts.push(`Read ${r.path||'file'}: ${String(r.content||'').slice(0,160)}`);
+    }else{
+      parts.push(`${s.capability} completed on ${s.device}.`);
+    }
+  }
+  return parts.length?parts.join(' '):'Task completed.';
+}
+
 async function submitNaturalIntent(text){
   const q=(text||'').trim(); if(!q)return;
   $('askInput').value='';
   setCoreState('thinking','Planning: '+q);
   try{
-    const t=await api('/v1/tasks',{method:'POST',body:JSON.stringify({intent:q})});
+    const t=await api('/v1/tasks',{method:'POST',body:JSON.stringify({intent:q,context:chatHistory})});
+    pushHistory('user',q);
     watchedTaskId=t.id;
     await loadAll();
   }catch(e){speak('Could not submit request: '+e.message)}
@@ -486,7 +519,8 @@ async function loadAll(){
         const wt=tasks.find(t=>t.id===watchedTaskId);
         if(wt&&wt.finished_at){
           watchedTaskId=null;
-          const summary=wt.clarification||(wt.status==='completed'?'Task completed.':`Task ${wt.status}: ${wt.error||'finished'}`);
+          const summary=summarizeTaskResult(wt);
+          pushHistory('assistant',summary);
           speak(summary);
         }
       }else if(running>0 && !isSpeaking){setCoreState('thinking','Executing coordinated steps…')}

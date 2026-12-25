@@ -56,6 +56,7 @@ class IntentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     intent: str = Field(min_length=3, max_length=2000)
     source_taint: str = Field(default="model", pattern=r"^(owner|trusted|model|untrusted|external|tool_output)$")
+    context: list[dict[str, str]] | None = Field(default=None, max_length=8)
 
 
 class DirectRequest(BaseModel):
@@ -436,7 +437,7 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     @app.post("/v1/tasks", dependencies=[Depends(admin)], status_code=202)
     async def submit_intent(req: IntentRequest):
         try:
-            return orch.submit_intent(req.intent, source_taint=req.source_taint)
+            return orch.submit_intent(req.intent, source_taint=req.source_taint, context=req.context)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
