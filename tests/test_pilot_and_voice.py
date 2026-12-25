@@ -233,3 +233,43 @@ def test_windows_pilot_driver_foreground_guard_and_voice_endpoints(data_dir: Pat
         admin = {"Authorization": f"Bearer {(data_dir / 'admin_token').read_text().strip()}"}
         assert client.post("/v1/voice/tts", json={"text": ""}, headers=admin).status_code == 204
         assert client.post("/v1/voice/transcribe", json={"pcm_f32_b64": ""}, headers=admin).status_code == 400
+
+
+def test_openultron_features_fastpath_and_web_handlers(monkeypatch):
+    reg = {"devices": [{"name": "laptop", "online": True, "capabilities": [
+        {"name": "system.media"}, {"name": "system.lock"}, {"name": "system.clipboard"},
+        {"name": "web.weather"}, {"name": "web.search"},
+    ]}]}
+    assert match_fastpath("pause the music", reg)["steps"][0]["args"] == {"action": "play_pause"}
+    assert match_fastpath("volume up", reg)["steps"][0]["args"] == {"action": "volume_up"}
+    assert match_fastpath("lock my pc", reg)["steps"][0]["capability"] == "system.lock"
+    assert match_fastpath("read clipboard", reg)["steps"][0]["capability"] == "system.clipboard"
+    assert match_fastpath("what is the weather in Pune?", reg)["steps"][0]["args"] == {"location": "Pune"}
+    assert match_fastpath("search quantum computing", reg)["steps"][0]["args"] == {"query": "quantum computing"}
+
+    import syrus.agent.host as host_mod
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    def _fake_get(url, **_kw):
+        if "wttr.in" in url:
+            return _FakeResp({
+                "current_condition": [{"temp_C": "26", "FeelsLikeC": "27", "humidity": "55",
+                                       "weatherDesc": [{"value": "Partly cloudy"}]}],
+                "nearest_area": [{"areaName": [{"value": "Pune"}]}],
+            })
+        return _FakeResp({"Heading": "Python", "AbstractText": "Python is a programming language.",
+                          "AbstractURL": "https://example.com"})
+
+    monkeypatch.setattr(host_mod.httpx, "get", _fake_get)
+    h = HostAdapter([], {})
+    assert h.execute("web.weather", {"location": "Pune"})["temp_c"] == "26"
+    assert "programming language" in h.execute("web.search", {"query": "Python"})["summary"]

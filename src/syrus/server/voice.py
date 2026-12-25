@@ -57,6 +57,10 @@ def format_approval_prompt(approval: dict[str, Any]) -> str:
         detail = f"type text into '{args.get('window', '')}'"
     elif cap == "pilot.screen.capture":
         detail = "capture a screenshot"
+    elif cap == "system.lock":
+        detail = "lock your workstation"
+    elif cap == "system.clipboard":
+        detail = "read your clipboard"
     elif cap == "eera.task.submit":
         detail = f"submit objective '{str(args.get('objective', ''))[:80]}' to Eera"
     else:

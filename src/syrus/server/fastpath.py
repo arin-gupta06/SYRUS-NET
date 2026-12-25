@@ -24,6 +24,10 @@ _APP_ALIASES = {
 _WIFI_RE = re.compile(r"\b(wi-?fi|ssid|signal|wireless|network details?)\b", re.IGNORECASE)
 _LAN_RE = re.compile(r"\b(lan devices?|connected devices?|arp|network devices?|devices? on (?:my |the )?network)\b", re.IGNORECASE)
 _SYS_RE = re.compile(r"\b(system info|specs?|specification|cpu|ram|memory|free disk|disk space|uptime|hostname)\b", re.IGNORECASE)
+_WEATHER_RE = re.compile(r"^\s*(?:what(?:'s| is) the )?weather(?:\s+(?:in|at|for)\s+([a-zA-Z0-9 ,.-]+))?\s*\??\s*$", re.IGNORECASE)
+_SEARCH_RE = re.compile(r"^\s*(?:search|look up|google|who is|what is)\s+(.+?)\s*\??\s*$", re.IGNORECASE)
+_LOCK_RE = re.compile(r"\b(lock (?:my )?(?:pc|computer|laptop|screen|workstation))\b", re.IGNORECASE)
+_CLIP_RE = re.compile(r"\b(clipboard|what(?:'s| is) copied)\b", re.IGNORECASE)
 
 
 def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | None:
@@ -52,12 +56,35 @@ def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | No
         apps = [a.lower() for a in offered["pilot.app.launch"].get("apps", [])]
         if app_id in apps:
             cap, args, purpose = "pilot.app.launch", {"app_id": app_id}, f"launch {app_id}"
+    elif _LOCK_RE.search(text) and "system.lock" in offered:
+        cap, purpose = "system.lock", "lock the workstation"
+    elif _CLIP_RE.search(text) and "system.clipboard" in offered:
+        cap, purpose = "system.clipboard", "read clipboard text"
+    elif re.search(r"\b(pause|play|resume)\s+(?:the\s+)?(?:music|media|song|track)\b", text, re.I) and "system.media" in offered:
+        cap, args, purpose = "system.media", {"action": "play_pause"}, "toggle media playback"
+    elif re.search(r"\bnext\s+(?:song|track)\b", text, re.I) and "system.media" in offered:
+        cap, args, purpose = "system.media", {"action": "next"}, "next media track"
+    elif re.search(r"\bprev(?:ious)?\s+(?:song|track)\b", text, re.I) and "system.media" in offered:
+        cap, args, purpose = "system.media", {"action": "prev"}, "previous media track"
+    elif re.search(r"\b(?:volume\s+up|louder|increase volume)\b", text, re.I) and "system.media" in offered:
+        cap, args, purpose = "system.media", {"action": "volume_up"}, "increase volume"
+    elif re.search(r"\b(?:volume\s+down|quieter|lower volume|decrease volume)\b", text, re.I) and "system.media" in offered:
+        cap, args, purpose = "system.media", {"action": "volume_down"}, "decrease volume"
+    elif re.search(r"\bmute\b", text, re.I) and "system.media" in offered:
+        cap, args, purpose = "system.media", {"action": "mute"}, "mute audio"
+    elif (m_w := _WEATHER_RE.match(text)) and "web.weather" in offered:
+        loc = (m_w.group(1) or "").strip()
+        cap, args, purpose = "web.weather", {"location": loc}, f"check weather{f' in {loc}' if loc else ''}"
     elif _LAN_RE.search(text) and "net.lan_devices" in offered:
         cap, purpose = "net.lan_devices", "inspect local ARP/neighbor devices"
     elif _WIFI_RE.search(text) and "net.wifi_info" in offered:
         cap, purpose = "net.wifi_info", "inspect Wi-Fi and local interfaces"
     elif _SYS_RE.search(text) and "system.info" in offered:
         cap, purpose = "system.info", "inspect device system specs"
+    elif (m_s := _SEARCH_RE.match(text)) and "web.search" in offered:
+        q = m_s.group(1).strip()
+        if len(q) >= 2:
+            cap, args, purpose = "web.search", {"query": q}, f"search web for {q}"
 
     if cap is None:
         return None

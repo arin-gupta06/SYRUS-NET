@@ -69,6 +69,18 @@ class PilotTypeArgs(_Args):
     press_enter: bool = False
 
 
+class MediaArgs(_Args):
+    action: Literal["play_pause", "next", "prev", "volume_up", "volume_down", "mute"]
+
+
+class WeatherArgs(_Args):
+    location: str = Field(default="", max_length=80)
+
+
+class WebSearchArgs(_Args):
+    query: str = Field(min_length=2, max_length=200)
+
+
 @dataclass(frozen=True)
 class Capability:
     name: str
@@ -94,6 +106,11 @@ CATALOG: dict[str, Capability] = {
         Capability("pilot.app.launch", "Launch a pre-approved application (by ID) from the device's allowlist", "high", PilotAppArgs),
         Capability("pilot.ui.click", "Click inside an allowlisted application window (aborts on user input)", "high", PilotClickArgs),
         Capability("pilot.ui.type", "Type text into an allowlisted application window (aborts on user input)", "high", PilotTypeArgs),
+        Capability("system.media", "Control media playback and volume (play_pause, next, prev, volume_up, volume_down, mute)", "low", MediaArgs),
+        Capability("system.lock", "Lock the device screen/workstation", "high", SystemInfoArgs),
+        Capability("system.clipboard", "Read current text from the device clipboard", "medium", SystemInfoArgs),
+        Capability("web.weather", "Fetch current weather for a city (or auto-detect)", "low", WeatherArgs),
+        Capability("web.search", "Look up factual summary for a web query", "low", WebSearchArgs),
     ]
 }
 

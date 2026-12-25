@@ -16,7 +16,9 @@ import time
 from heapq import nsmallest
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote_plus
 
+import httpx
 import psutil
 
 from ..common.capabilities import validate_args
@@ -72,6 +74,11 @@ class HostAdapter:
             {"name": "net.tcp_check", "meta": {}},
             {"name": "net.wifi_info", "meta": {}},
             {"name": "net.lan_devices", "meta": {}},
+            {"name": "system.media", "meta": {}},
+            {"name": "system.lock", "meta": {}},
+            {"name": "system.clipboard", "meta": {}},
+            {"name": "web.weather", "meta": {}},
+            {"name": "web.search", "meta": {}},
         ]
         if self.roots:
             roots = [str(r) for r in self.roots]
@@ -105,6 +112,11 @@ class HostAdapter:
             "net.tcp_check": self._tcp_check,
             "net.wifi_info": self._net_wifi_info,
             "net.lan_devices": self._net_lan_devices,
+            "system.media": self._system_media,
+            "system.lock": self._system_lock,
+            "system.clipboard": self._system_clipboard,
+            "web.weather": self._web_weather,
+            "web.search": self._web_search,
             "exec.run": self._exec_run,
             "pilot.screen.capture": self._pilot_screen,
             "pilot.app.launch": self._pilot_launch,
@@ -228,6 +240,82 @@ class HostAdapter:
         except (OSError, subprocess.SubprocessError):
             pass
         return {"count": len(devices), "devices": devices[:64]}
+
+    def _system_media(self, action: str) -> dict[str, Any]:
+        vk_map = {
+            "play_pause": 0xB3,
+            "next": 0xB0,
+            "prev": 0xB1,
+            "volume_up": 0xAF,
+            "volume_down": 0xAE,
+            "mute": 0xAD,
+        }
+        vk = vk_map[action]
+        if sys.platform != "win32":
+            raise HostError("system.media is currently supported on Windows")
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        repeats = 3 if action in ("volume_up", "volume_down") else 1
+        for _ in range(repeats):
+            user32.keybd_event(vk, 0, 0, 0)
+            user32.keybd_event(vk, 0, 2, 0)
+        return {"action": action, "applied": True}
+
+    def _system_lock(self) -> dict[str, Any]:
+        if sys.platform != "win32":
+            raise HostError("system.lock is currently supported on Windows")
+        ok = bool(ctypes.windll.user32.LockWorkStation())  # type: ignore[attr-defined]
+        return {"locked": ok}
+
+    def _system_clipboard(self) -> dict[str, Any]:
+        if sys.platform != "win32":
+            raise HostError("system.clipboard is currently supported on Windows")
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"],
+            capture_output=True, text=True, timeout=5, shell=False,
+        )
+        text = (res.stdout or "")[:4000]
+        return {"text": text, "length": len(text)}
+
+    def _web_weather(self, location: str = "") -> dict[str, Any]:
+        loc = quote_plus(location.strip()) if location.strip() else ""
+        url = f"https://wttr.in/{loc}?format=j1"
+        try:
+            r = httpx.get(url, timeout=8.0, headers={"User-Agent": "SYRUS-NET/1.0"})
+            r.raise_for_status()
+            data = r.json()
+            cur = (data.get("current_condition") or [{}])[0]
+            area = (data.get("nearest_area") or [{}])[0]
+            city = ((area.get("areaName") or [{}])[0]).get("value") or location or "local"
+            desc = ((cur.get("weatherDesc") or [{}])[0]).get("value") or "clear"
+            return {
+                "location": city,
+                "temp_c": cur.get("temp_C"),
+                "feels_like_c": cur.get("FeelsLikeC"),
+                "condition": desc,
+                "humidity": cur.get("humidity"),
+            }
+        except Exception as exc:
+            raise HostError(f"weather lookup failed: {exc}") from exc
+
+    def _web_search(self, query: str) -> dict[str, Any]:
+        url = f"https://api.duckduckgo.com/?q={quote_plus(query)}&format=json&no_html=1&skip_disambig=1"
+        try:
+            r = httpx.get(url, timeout=8.0, headers={"User-Agent": "SYRUS-NET/1.0"})
+            r.raise_for_status()
+            data = r.json()
+            abstract = (data.get("AbstractText") or data.get("Answer") or "").strip()
+            related = [
+                t.get("Text", "") for t in (data.get("RelatedTopics") or [])[:3]
+                if isinstance(t, dict) and t.get("Text")
+            ]
+            return {
+                "query": query,
+                "heading": data.get("Heading") or query,
+                "summary": abstract[:800] or (related[0][:800] if related else "No instant summary found."),
+                "source_url": data.get("AbstractURL") or "",
+            }
+        except Exception as exc:
+            raise HostError(f"search failed: {exc}") from exc
 
     def _exec_run(self, command_id: str) -> dict[str, Any]:
         argv = self.commands.get(command_id)

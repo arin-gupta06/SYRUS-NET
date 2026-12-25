@@ -413,6 +413,16 @@ function summarizeTaskResult(t){
       parts.push(`Listed ${(r.entries||[]).length} items in ${r.path||'folder'}.`);
     }else if(s.capability==='fs.read'){
       parts.push(`Read ${r.path||'file'}: ${String(r.content||'').slice(0,160)}`);
+    }else if(s.capability==='web.weather'){
+      parts.push(`Weather in ${r.location||'your area'}: ${r.temp_c??'?'} degrees Celsius, ${r.condition||''}, humidity ${r.humidity??'?'} percent.`);
+    }else if(s.capability==='web.search'){
+      parts.push(`${r.summary||'No summary found.'}`);
+    }else if(s.capability==='system.media'){
+      parts.push(`Media ${r.action||'updated'}.`);
+    }else if(s.capability==='system.clipboard'){
+      parts.push(r.text?`Clipboard: ${String(r.text).slice(0,160)}`:'Clipboard is empty.');
+    }else if(s.capability==='pilot.app.launch'){
+      parts.push(`Launched ${r.app_id||'application'}.`);
     }else{
       parts.push(`${s.capability} completed on ${s.device}.`);
     }
