@@ -1,17 +1,21 @@
 const { app, BrowserWindow, Tray, Menu, globalShortcut, nativeImage } = require("electron");
-const { spawn } = require("child_process");
+const { spawn, execFile } = require("child_process");
 const fs = require("fs");
+const http = require("http");
 const https = require("https");
 const os = require("os");
 const path = require("path");
 
 const SERVER_URL = process.env.SYRUS_SERVER_URL || "https://127.0.0.1:8443";
 const DATA_DIR = process.env.SYRUS_DATA_DIR || path.join(os.homedir(), ".syrus", "server");
+const AGENT_DIR = process.env.SYRUS_AGENT_DIR || path.join(os.homedir(), ".syrus", "agent");
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 let mainWindow = null;
 let tray = null;
 let serverProc = null;
+let agentProc = null;
+let ollamaProc = null;
 let isQuitting = false;
 
 function resolveSyrusBin() {
@@ -22,9 +26,9 @@ function resolveSyrusBin() {
   return "syrus";
 }
 
-function checkHealth() {
+function checkHttps(url) {
   return new Promise((resolve) => {
-    const req = https.get(`${SERVER_URL}/v1/health`, { rejectUnauthorized: false }, (res) => {
+    const req = https.get(url, { rejectUnauthorized: false }, (res) => {
       resolve(res.statusCode === 200);
     });
     req.on("error", () => resolve(false));
@@ -35,23 +39,95 @@ function checkHealth() {
   });
 }
 
+function checkHttp(url) {
+  return new Promise((resolve) => {
+    const req = http.get(url, (res) => {
+      resolve(res.statusCode >= 200 && res.statusCode < 500);
+    });
+    req.on("error", () => resolve(false));
+    req.setTimeout(1000, () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function runCmd(bin, args) {
+  return new Promise((resolve) => {
+    execFile(bin, args, { windowsHide: true }, (err, stdout, stderr) => {
+      resolve({ ok: !err, stdout: (stdout || "").trim(), stderr: (stderr || "").trim() });
+    });
+  });
+}
+
+async function ensureOllama() {
+  if (await checkHttp("http://127.0.0.1:11434/api/tags")) return;
+  try {
+    ollamaProc = spawn("ollama", ["serve"], { stdio: "ignore", windowsHide: true });
+    ollamaProc.on("error", () => { ollamaProc = null; });
+    for (let i = 0; i < 20; i++) {
+      if (await checkHttp("http://127.0.0.1:11434/api/tags")) return;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  } catch (_) {}
+}
+
 async function ensureServer() {
-  if (await checkHealth()) return;
+  if (await checkHttps(`${SERVER_URL}/v1/health`)) return;
   const bin = resolveSyrusBin();
   if (!fs.existsSync(path.join(DATA_DIR, "config.json"))) {
-    await new Promise((resolve) => {
-      const init = spawn(bin, ["init", "--data-dir", DATA_DIR], { stdio: "inherit" });
-      init.on("exit", resolve);
-    });
+    await runCmd(bin, ["init", "--data-dir", DATA_DIR]);
   }
   serverProc = spawn(bin, ["serve", "--data-dir", DATA_DIR], {
     stdio: "inherit",
     windowsHide: true,
   });
   for (let i = 0; i < 40; i++) {
-    if (await checkHealth()) return;
+    if (await checkHttps(`${SERVER_URL}/v1/health`)) return;
     await new Promise((r) => setTimeout(r, 250));
   }
+}
+
+async function ensureLocalAgent() {
+  const bin = resolveSyrusBin();
+  const agentCfg = path.join(AGENT_DIR, "agent.json");
+  if (!fs.existsSync(agentCfg)) {
+    const tok = await runCmd(bin, ["ctl", "--data-dir", DATA_DIR, "token", "--tag", "laptop"]);
+    const token = tok.stdout.split(/\r?\n/)[0]?.trim();
+    const caPath = path.join(DATA_DIR, "tls", "ca.pem");
+    if (token && fs.existsSync(caPath)) {
+      await runCmd(bin, [
+        "agent", "--agent-dir", AGENT_DIR,
+        "enroll", "--server", SERVER_URL, "--ca", caPath, "--token", token, "--name", "laptop",
+      ]);
+    }
+  }
+  if (fs.existsSync(agentCfg)) {
+    agentProc = spawn(bin, ["agent", "--agent-dir", AGENT_DIR, "run"], {
+      stdio: "inherit",
+      windowsHide: true,
+    });
+    agentProc.on("error", () => { agentProc = null; });
+  }
+}
+
+function autoSignIn() {
+  const tokPath = path.join(DATA_DIR, "admin_token");
+  if (!fs.existsSync(tokPath) || !mainWindow) return;
+  const token = fs.readFileSync(tokPath, "utf8").trim();
+  if (!token) return;
+  const safeTok = JSON.stringify(token);
+  mainWindow.webContents.executeJavaScript(`
+    (function(){
+      const lw = document.getElementById('loginWrap');
+      const tokEl = document.getElementById('token');
+      const btn = document.getElementById('signin');
+      if (lw && !lw.classList.contains('hidden') && tokEl && btn && !tokEl.value) {
+        tokEl.value = ${safeTok};
+        btn.click();
+      }
+    })();
+  `).catch(() => {});
 }
 
 function createWindow() {
@@ -70,6 +146,9 @@ function createWindow() {
   });
 
   mainWindow.loadURL(SERVER_URL);
+  mainWindow.webContents.on("did-finish-load", () => {
+    setTimeout(autoSignIn, 350);
+  });
   mainWindow.on("close", (e) => {
     if (!isQuitting) {
       e.preventDefault();
@@ -120,7 +199,8 @@ app.on("certificate-error", (event, _webContents, url, _error, _certificate, cal
 });
 
 app.whenReady().then(async () => {
-  await ensureServer();
+  await Promise.all([ensureOllama(), ensureServer()]);
+  await ensureLocalAgent();
   createWindow();
   createTray();
   globalShortcut.register("CommandOrControl+Shift+S", toggleWindow);
@@ -128,8 +208,7 @@ app.whenReady().then(async () => {
 
 app.on("will-quit", () => {
   globalShortcut.unregisterAll();
-  if (serverProc && !serverProc.killed) {
-    serverProc.kill();
+  for (const p of [agentProc, serverProc, ollamaProc]) {
+    if (p && !p.killed) p.kill();
   }
 });
-
