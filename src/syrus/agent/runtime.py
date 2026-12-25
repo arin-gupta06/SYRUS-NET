@@ -59,10 +59,13 @@ def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
     shared = agent_dir / "shared"
     roots = roots if roots is not None else [str(shared)]
     commands = commands if commands is not None else DEFAULT_COMMANDS
+    pilot_apps = {"calculator": ["calc.exe"], "notepad": ["notepad.exe"], "paint": ["mspaint.exe"]} if sys.platform == "win32" else {}
+    pilot_windows = ["calculator", "notepad", "paint"] if sys.platform == "win32" else []
 
     key = crypto.generate_identity()
     pub = crypto.public_b64(key)
-    adapter = HostAdapter(roots, commands)
+    pilot_driver = WindowsPilotDriver() if (sys.platform == "win32" and pilot_windows) else None
+    adapter = HostAdapter(roots, commands, pilot_apps=pilot_apps, pilot_windows=pilot_windows, pilot_driver=pilot_driver)
     proof_body: dict[str, Any] = {"purpose": ENROLL_PURPOSE, "name": name, "public_key": pub}
     wg_private = wg_public = None
     if overlay:
@@ -91,7 +94,8 @@ def enroll(server: str, ca_path: Path, token: str, name: str, agent_dir: Path,
     (agent_dir / "ca.pem").write_bytes(Path(ca_path).read_bytes())
     crypto.save_private_key(key, agent_dir / AGENT_KEY_FILE)
     cfg = {"server": server, "device_id": resp["device_id"], "name": name,
-           "control_public_key": resp["control_public_key"], "roots": roots, "commands": commands}
+           "control_public_key": resp["control_public_key"], "roots": roots, "commands": commands,
+           "pilot_apps": pilot_apps, "pilot_windows": pilot_windows}
     bundle = resp.get("overlay")
     if overlay:
         if not isinstance(bundle, dict) or wg_private is None:
