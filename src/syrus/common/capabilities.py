@@ -6,7 +6,7 @@ exist here; it cannot invent new ones or change their risk.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -48,6 +48,27 @@ class EeraMcpCallArgs(_Args):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+class PilotScreenArgs(_Args):
+    window: str | None = Field(default=None, max_length=120)
+
+
+class PilotAppArgs(_Args):
+    app_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
+
+
+class PilotClickArgs(_Args):
+    window: str = Field(min_length=1, max_length=120)
+    x: int = Field(ge=0, le=10000)
+    y: int = Field(ge=0, le=10000)
+    button: Literal["left", "right", "double"] = "left"
+
+
+class PilotTypeArgs(_Args):
+    window: str = Field(min_length=1, max_length=120)
+    text: str = Field(min_length=1, max_length=500)
+    press_enter: bool = False
+
+
 @dataclass(frozen=True)
 class Capability:
     name: str
@@ -67,6 +88,10 @@ CATALOG: dict[str, Capability] = {
         Capability("eera.status", "Read Eera's local product status", "low", SystemInfoArgs),
         Capability("eera.mcp.call", "Invoke an allowlisted Eera MCP tool inside the Eera product", "high", EeraMcpCallArgs),
         Capability("eera.task.submit", "Submit an objective to Eera's internal task engine", "high", EeraTaskArgs),
+        Capability("pilot.screen.capture", "Capture a bounded screenshot or window metadata", "medium", PilotScreenArgs),
+        Capability("pilot.app.launch", "Launch a pre-approved application (by ID) from the device's allowlist", "high", PilotAppArgs),
+        Capability("pilot.ui.click", "Click inside an allowlisted application window (aborts on user input)", "high", PilotClickArgs),
+        Capability("pilot.ui.type", "Type text into an allowlisted application window (aborts on user input)", "high", PilotTypeArgs),
     ]
 }
 

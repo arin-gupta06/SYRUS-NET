@@ -12,6 +12,7 @@ from .consent import select_grant
 from .db import Database
 from .feedback import render_observations
 from .hub import Hub
+from ..common.security import is_sensitive_path
 from .planner import PlanPayload, PlannerError
 from .policy import Decision, PolicyEngine
 from pydantic import ValidationError
@@ -617,13 +618,24 @@ class Orchestrator:
                    args: dict[str, Any], risk: str, target_name: str,
                    tags: list[str], consume_grant: bool,
                    source_taint: str = "owner") -> tuple[Decision, str | None]:
-        decision = self.policy.decide(capability=capability, risk=risk,
+        sensitive_reason = (
+            is_sensitive_path(str(args.get("path", "")))
+            if capability in ("fs.read", "fs.list") else None
+        )
+        effective_risk = "high" if sensitive_reason else risk
+        decision = self.policy.decide(capability=capability, risk=effective_risk,
                                       device_name=target_name, device_tags=tags)
+        if sensitive_reason and decision.effect == "allow":
+            decision = Decision("confirm", "sensitive-path",
+                                f"Sensitive path requires owner confirmation: {sensitive_reason}")
+        elif sensitive_reason and decision.effect == "confirm":
+            decision = Decision("confirm", decision.rule,
+                                f"Sensitive path ({sensitive_reason}); {decision.reason}")
         if decision.effect != "confirm":
             return decision, None
         if source_taint in GRANT_BLOCKING_TAINTS:
             return decision, None
-        grant = self._find_grant(target_type, target_id, capability, args, risk)
+        grant = self._find_grant(target_type, target_id, capability, args, effective_risk)
         if grant is None:
             return decision, None
         if consume_grant and not self.db.consume_consent_grant(grant["id"]):
@@ -1023,6 +1035,7 @@ class Orchestrator:
                 self.db.audit("orchestrator", "approval.requested",
                               {"approval_id": aid, "task_id": task["id"]})
         step.update(status="awaiting_approval", approval_id=aid)
+        assert isinstance(aid, str)
         task["status"] = "awaiting_approval"
         self.db.save_task(task)
         # The deadline is anchored to when the approval was requested, so a restart

@@ -164,14 +164,14 @@ class Planner:
         self.timeout_s = timeout_s
         self.options = {"temperature": 0, "num_ctx": 8192, **(options or {})}
 
-    def _messages(self, intent: str, devices: list[dict[str, Any]], feedback: str | None,
+    def _messages(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any], feedback: str | None,
                   previous_plan: dict[str, Any] | None = None,
                   observations: str | None = None) -> list[dict[str, str]]:
         return build_messages(intent, devices, feedback, previous_plan, observations)
 
-    async def plan(self, intent: str, devices: list[dict[str, Any]], feedback: str | None = None,
+    async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any], feedback: str | None = None,
                    previous_plan: dict[str, Any] | None = None,
-                   observations: str | None = None) -> dict[str, Any]:
+                   observations: str | None = None, **_: Any) -> dict[str, Any]:
         body = {
             "model": self.model,
             "messages": self._messages(intent, devices, feedback, previous_plan, observations),

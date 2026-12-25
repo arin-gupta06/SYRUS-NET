@@ -5,20 +5,41 @@ command execution is limited to a fixed allowlist of argv lists defined on the d
 """
 from __future__ import annotations
 
+import ctypes
 import platform
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from heapq import nsmallest
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import psutil
 
 from ..common.capabilities import validate_args
 
 MAX_OUTPUT_CHARS = 16_000
+MIN_USER_IDLE_MS = 1500
+_BLOCKED_PILOT_WINDOWS = (
+    "password", "1password", "bitwarden", "keepass", "credential",
+    "bank", "wallet", "user account control",
+)
+
+
+def _windows_idle_ms() -> int:
+    """Return milliseconds since the last mouse/keyboard input on Windows."""
+    if sys.platform != "win32":
+        return MIN_USER_IDLE_MS + 1000
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+    lii = _LASTINPUTINFO()
+    lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):  # type: ignore[attr-defined]
+        return 0
+    tick = ctypes.windll.kernel32.GetTickCount()  # type: ignore[attr-defined]
+    return max(0, (tick - lii.dwTime) & 0xFFFFFFFF)
 
 
 class HostError(Exception):
@@ -26,9 +47,22 @@ class HostError(Exception):
 
 
 class HostAdapter:
-    def __init__(self, roots: list[str], commands: dict[str, list[str]]):
+    def __init__(
+        self,
+        roots: list[str],
+        commands: dict[str, list[str]],
+        *,
+        pilot_apps: dict[str, list[str]] | None = None,
+        pilot_windows: list[str] | None = None,
+        pilot_driver: Any = None,
+        idle_ms_fn: Callable[[], int] | None = None,
+    ):
         self.roots = [Path(r).expanduser().resolve() for r in roots]
         self.commands = commands
+        self.pilot_apps = pilot_apps or {}
+        self.pilot_windows = [w.lower() for w in (pilot_windows or [])]
+        self.pilot_driver = pilot_driver
+        self.idle_ms_fn = idle_ms_fn or _windows_idle_ms
 
     # ------------------------------------------------------------- advertise
     def capabilities(self) -> list[dict[str, Any]]:
@@ -41,6 +75,15 @@ class HostAdapter:
             caps += [{"name": "fs.list", "meta": {"roots": roots}}, {"name": "fs.read", "meta": {"roots": roots}}]
         if self.commands:
             caps.append({"name": "exec.run", "meta": {"commands": sorted(self.commands)}})
+        if self.pilot_apps:
+            caps.append({"name": "pilot.app.launch", "meta": {"apps": sorted(self.pilot_apps)}})
+        if self.pilot_driver is not None:
+            caps.append({"name": "pilot.screen.capture", "meta": {}})
+            if self.pilot_windows:
+                caps += [
+                    {"name": "pilot.ui.click", "meta": {"windows": self.pilot_windows[:8]}},
+                    {"name": "pilot.ui.type", "meta": {"windows": self.pilot_windows[:8]}},
+                ]
         return caps
 
     def offered(self) -> set[str]:
@@ -57,6 +100,10 @@ class HostAdapter:
         handler = {
             "system.info": self._system_info, "fs.list": self._fs_list, "fs.read": self._fs_read,
             "net.tcp_check": self._tcp_check, "exec.run": self._exec_run,
+            "pilot.screen.capture": self._pilot_screen,
+            "pilot.app.launch": self._pilot_launch,
+            "pilot.ui.click": self._pilot_click,
+            "pilot.ui.type": self._pilot_type,
         }[capability]
         return handler(**args)
 
@@ -167,3 +214,52 @@ class HostAdapter:
             proc.wait(timeout=5)
         except (subprocess.TimeoutExpired, OSError):
             pass
+
+    # -------------------------------------------------------- controlled pilot
+    def _check_pilot_ready(self, window: str | None = None) -> None:
+        if self.idle_ms_fn() < MIN_USER_IDLE_MS:
+            raise HostError("pilot aborted: user input detected (mouse/keyboard active)")
+        if window is not None:
+            low = window.lower()
+            if any(b in low for b in _BLOCKED_PILOT_WINDOWS):
+                raise HostError(f"pilot refused: window '{window}' is in the blocked sensitive-app list")
+            if not any(allowed in low for allowed in self.pilot_windows):
+                raise HostError(f"pilot refused: window '{window}' is not in this device's allowlist")
+
+    def _pilot_screen(self, window: str | None = None) -> dict[str, Any]:
+        if self.pilot_driver is None:
+            raise HostError("no pilot driver configured")
+        self._check_pilot_ready(None)
+        if window and any(b in window.lower() for b in _BLOCKED_PILOT_WINDOWS):
+            raise HostError(f"pilot refused: cannot capture sensitive window '{window}'")
+        return self.pilot_driver.capture_screen(window=window)
+
+    def _pilot_launch(self, app_id: str) -> dict[str, Any]:
+        argv = self.pilot_apps.get(app_id)
+        if argv is None:
+            raise HostError(f"application '{app_id}' is not in this device's pilot allowlist")
+        self._check_pilot_ready(None)
+        try:
+            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    stdin=subprocess.DEVNULL, shell=False)
+        except OSError as exc:
+            raise HostError(f"could not launch '{app_id}': {exc}") from exc
+        return {"app_id": app_id, "pid": proc.pid, "launched": True}
+
+    def _pilot_click(self, window: str, x: int, y: int, button: str = "left") -> dict[str, Any]:
+        if self.pilot_driver is None:
+            raise HostError("no pilot driver configured")
+        self._check_pilot_ready(window)
+        res = self.pilot_driver.click(window=window, x=x, y=y, button=button)
+        if self.idle_ms_fn() < MIN_USER_IDLE_MS:
+            raise HostError("pilot aborted: user input detected during click")
+        return res
+
+    def _pilot_type(self, window: str, text: str, press_enter: bool = False) -> dict[str, Any]:
+        if self.pilot_driver is None:
+            raise HostError("no pilot driver configured")
+        self._check_pilot_ready(window)
+        res = self.pilot_driver.type_text(window=window, text=text, press_enter=press_enter)
+        if self.idle_ms_fn() < MIN_USER_IDLE_MS:
+            raise HostError("pilot aborted: user input detected during typing")
+        return res

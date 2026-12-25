@@ -228,3 +228,31 @@ def secure_path(path: Path, *, recursive: bool = True) -> bool:
 
 def _chmod_private(path: Path) -> None:
     os.chmod(path, 0o700 if path.is_dir() else 0o600)
+
+
+_SENSITIVE_FILENAMES = {
+    ".env", ".npmrc", ".pypirc", ".netrc", "id_rsa", "id_ed25519", "id_ecdsa",
+    "authorized_keys", "known_hosts", "shadow", "sudoers", "admin_token",
+}
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx")
+_SENSITIVE_KEYWORDS = ("secret", "credential", "password", "private_key", "apikey", "api_key", "token")
+
+
+def is_sensitive_path(raw_path: str) -> str | None:
+    """Return a plain-language reason if ``raw_path`` looks like a secret/key/credential path."""
+    if not raw_path:
+        return None
+    normalized = raw_path.replace("\\", "/").strip()
+    parts = [p.lower() for p in normalized.split("/") if p]
+    if not parts:
+        return None
+    name = parts[-1]
+    if name in _SENSITIVE_FILENAMES or name.startswith(".env."):
+        return f"target '{name}' matches a sensitive configuration/key filename"
+    if any(name.endswith(ext) for ext in _SENSITIVE_SUFFIXES):
+        return f"target '{name}' has a sensitive key/certificate extension"
+    if ".ssh" in parts or ".aws" in parts or ".gnupg" in parts:
+        return "target is inside a sensitive credential directory"
+    if any(kw in name for kw in _SENSITIVE_KEYWORDS):
+        return f"target '{name}' contains a sensitive keyword"
+    return None

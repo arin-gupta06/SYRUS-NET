@@ -27,7 +27,7 @@ from .planner import Planner
 from .policy import PolicyEngine
 from .proactive import ProactiveEngine, ProactiveError
 from .ui import SESSION_COOKIE, add_ui, lookup_session
-from .voice import VoicePermitError, VoicePermitService
+from .voice import VoicePermitError, VoicePermitService, format_approval_prompt
 from .world import EventBus, WorldError, WorldModel
 
 ENROLL_PURPOSE = "syrus-enroll"
@@ -152,6 +152,7 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
             planner = model_broker
         else:
             planner = Planner(cfg["ollama_url"], cfg["model"])
+    assert planner is not None
     orch = Orchestrator(db, hub, policy, planner,
                         approval_timeout_s=float(cfg.get("approval_timeout_s", approval_timeout_s)),
                         max_attempts=int(cfg.get("max_attempts", 3)),
@@ -543,7 +544,10 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
 
     @app.get("/v1/approvals", dependencies=[Depends(admin)])
     async def approvals(status: str | None = "pending"):
-        return db.list_approvals(None if status == "all" else status)
+        items = db.list_approvals(None if status == "all" else status)
+        for item in items:
+            item["plain_prompt"] = format_approval_prompt(item)
+        return items
 
     @app.post("/v1/approvals/{approval_id}/signed-approve", dependencies=[Depends(admin)])
     async def signed_approve(approval_id: str, body: dict[str, Any]):

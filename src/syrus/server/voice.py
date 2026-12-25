@@ -37,6 +37,33 @@ def approval_plan_hash(approval: dict[str, Any]) -> str:
     }))
 
 
+def format_approval_prompt(approval: dict[str, Any]) -> str:
+    """Return a plain-language explanation and confirmation prompt for the owner."""
+    cap = approval.get("capability", "")
+    args = approval.get("args") or {}
+    target = approval.get("device_id", "device")
+    reason = approval.get("reason") or "owner approval required"
+    if cap == "fs.read":
+        detail = f"read file '{args.get('path', '')}'"
+    elif cap == "fs.list":
+        detail = f"list folder '{args.get('path', '')}'"
+    elif cap == "exec.run":
+        detail = f"run command '{args.get('command_id', '')}'"
+    elif cap == "pilot.app.launch":
+        detail = f"launch application '{args.get('app_id', '')}'"
+    elif cap == "pilot.ui.click":
+        detail = f"click inside '{args.get('window', '')}' at ({args.get('x', 0)}, {args.get('y', 0)})"
+    elif cap == "pilot.ui.type":
+        detail = f"type text into '{args.get('window', '')}'"
+    elif cap == "pilot.screen.capture":
+        detail = "capture a screenshot"
+    elif cap == "eera.task.submit":
+        detail = f"submit objective '{str(args.get('objective', ''))[:80]}' to Eera"
+    else:
+        detail = f"execute {cap}"
+    return f"Attention needed ({approval.get('risk', 'medium')} risk): {target} wants to {detail}. Reason: {reason}. Allow or deny?"
+
+
 def parse_utterance(text: str) -> dict[str, Any]:
     """Parse a spoken command into a strict permit intent, rejecting ambiguity."""
     norm = " ".join((text or "").lower().strip().split())
@@ -122,7 +149,7 @@ class VoicePermitService:
                 raise VoicePermitError("voice challenge already used (replay rejected)")
             if time.time() > ch["expires_at"]:
                 raise VoicePermitError("voice challenge expired")
-            if not secrets.compare_digest(str(nonce), ch["nonce"]):
+            if not secrets.compare_digest(nonce, ch["nonce"]):
                 raise VoicePermitError("challenge nonce mismatch")
 
             approval = self.db.get_approval(ch["approval_id"])
@@ -142,10 +169,7 @@ class VoicePermitService:
                 return {
                     "action": "explain",
                     "approval_id": ch["approval_id"],
-                    "explanation": (
-                        f"Step {approval['step_id']} requests {approval['capability']} "
-                        f"({approval['risk']} risk): {approval.get('reason') or 'approval required'}."
-                    ),
+                    "explanation": format_approval_prompt(approval),
                 }
 
             if action.startswith("allow") and require_biometric_for_high_risk and approval["risk"] == "high":
@@ -219,3 +243,4 @@ class VoicePermitService:
                 "approval_id": approval_id, "plan_hash": plan_hash,
             })
             return {"ok": True, "approval_id": approval_id, "device_id": device_id, "plan_hash": plan_hash}
+

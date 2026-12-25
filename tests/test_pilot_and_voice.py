@@ -1,0 +1,176 @@
+"""Tests for sensitive-path escalation, controlled pilot.* capabilities, Voice ID, and hands-free loop."""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from syrus.agent.host import HostAdapter, HostError
+from syrus.agent.voice_client import HandsFreeClient
+from syrus.agent.voice_id import OwnerVoiceVerifier, cosine_similarity
+from syrus.common import crypto
+from syrus.common.security import is_sensitive_path
+from syrus.server.app import create_app
+
+from conftest import FakePlanner
+
+
+class _FakePilotDriver:
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def capture_screen(self, window: str | None = None) -> dict:
+        self.calls.append(("screen", {"window": window}))
+        return {"window": window or "desktop", "width": 1920, "height": 1080}
+
+    def click(self, window: str, x: int, y: int, button: str = "left") -> dict:
+        self.calls.append(("click", {"window": window, "x": x, "y": y, "button": button}))
+        return {"clicked": True, "window": window, "x": x, "y": y}
+
+    def type_text(self, window: str, text: str, press_enter: bool = False) -> dict:
+        self.calls.append(("type", {"window": window, "text": text, "press_enter": press_enter}))
+        return {"typed": len(text), "window": window}
+
+
+def _poll_until(fn, timeout: float = 3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        val = fn()
+        if val:
+            return val
+        time.sleep(0.01)
+    raise AssertionError("timed out waiting for condition")
+
+
+# ------------------------------------------------ sensitive-path escalation
+
+def test_is_sensitive_path_detects_secrets_and_allows_normal_files():
+    assert is_sensitive_path("/home/user/notes.txt") is None
+    assert is_sensitive_path("/home/user/project/.env") is not None
+    assert is_sensitive_path("C:\\Users\\a\\.ssh\\id_rsa") is not None
+    assert is_sensitive_path("/app/keys/server.pem") is not None
+    assert is_sensitive_path("/app/db_credentials.json") is not None
+
+
+def test_sensitive_path_forces_owner_approval_with_plain_prompt(data_dir: Path):
+    # Policy allows low and medium, but sensitive fs.read must escalate to high -> confirm!
+    (data_dir / "policy.yaml").write_text(
+        "default: deny\nrules:\n"
+        "  - name: allow-low-med\n    match: { risk: [low, medium] }\n    effect: allow\n"
+        "  - name: confirm-high\n    match: { risk: high }\n    effect: confirm\n"
+    )
+    plan = {"clarification": None, "steps": [{
+        "id": "s1", "device": "dev1", "agent": None, "capability": "fs.read",
+        "args": {"path": "/workspace/.env"}, "depends_on": [], "purpose": "read env",
+    }], "needs_followup": False}
+    app = create_app(data_dir, planner=FakePlanner([plan]))
+
+    with TestClient(app) as client:
+        admin = {"Authorization": f"Bearer {(data_dir / 'admin_token').read_text().strip()}"}
+        token = client.post("/v1/admin/enrollment-tokens", json={"tags": ["test"]}, headers=admin).json()["token"]
+        key = crypto.generate_identity()
+        pub = crypto.public_b64(key)
+        res = client.post("/v1/enroll", json={
+            "name": "dev1", "os": "windows", "token": token, "public_key": pub,
+            "proof": crypto.sign(key, {"purpose": "syrus-enroll", "name": "dev1", "public_key": pub}),
+            "capabilities": [{"name": "fs.read", "meta": {"roots": ["/workspace"]}}],
+        })
+        assert res.status_code == 200
+
+        client.post("/v1/tasks", json={"intent": "read .env"}, headers=admin)
+        pending = _poll_until(lambda: client.get("/v1/approvals", headers=admin).json())
+        assert len(pending) == 1
+        assert ".env" in pending[0]["plain_prompt"]
+        assert "Sensitive path" in pending[0]["reason"]
+
+
+# ------------------------------------------------ controlled pilot.*
+
+def test_pilot_capabilities_allowlist_and_user_input_preemption(tmp_path: Path):
+    driver = _FakePilotDriver()
+    idle = {"ms": 5000}
+    host = HostAdapter(
+        [str(tmp_path)], {},
+        pilot_apps={"notepad": ["notepad.exe"]},
+        pilot_windows=["notepad", "calculator"],
+        pilot_driver=driver,
+        idle_ms_fn=lambda: idle["ms"],
+    )
+    assert {"pilot.app.launch", "pilot.screen.capture", "pilot.ui.click", "pilot.ui.type"} <= host.offered()
+
+    # Allowed window succeeds when user is idle
+    assert host.execute("pilot.ui.click", {"window": "Untitled - Notepad", "x": 100, "y": 200})["clicked"] is True
+    assert host.execute("pilot.ui.type", {"window": "Calculator", "text": "42"})["typed"] == 2
+
+    # Unallowlisted window and sensitive/blocked window refused
+    with pytest.raises(HostError, match="allowlist"):
+        host.execute("pilot.ui.click", {"window": "Terminal", "x": 10, "y": 10})
+    with pytest.raises(HostError, match="blocked"):
+        host.execute("pilot.ui.type", {"window": "1Password", "text": "abc"})
+    with pytest.raises(HostError, match="allowlist"):
+        host.execute("pilot.app.launch", {"app_id": "cmd"})
+
+    # User input preemption (dead-man switch) aborts immediately
+    idle["ms"] = 100
+    with pytest.raises(HostError, match="user input detected"):
+        host.execute("pilot.ui.click", {"window": "Notepad", "x": 50, "y": 50})
+    with pytest.raises(HostError, match="user input detected"):
+        host.execute("pilot.screen.capture", {})
+
+
+# ------------------------------------------------ Voice ID & hands-free client
+
+def test_owner_voice_id_similarity_and_threshold():
+    v = OwnerVoiceVerifier(threshold=0.30)
+    v._owner = [1.0, 0.0, 0.0, 0.0]
+    ok_owner, score_owner = v.verify_embedding([0.95, 0.1, 0.0, 0.0])
+    ok_other, score_other = v.verify_embedding([0.0, 1.0, 0.0, 0.0])
+    assert ok_owner is True and score_owner > 0.9
+    assert ok_other is False and score_other == pytest.approx(0.0)
+    assert cosine_similarity([1.0, 0.0], [1.0, 0.0]) == pytest.approx(1.0)
+
+
+def test_hands_free_client_asks_plain_prompt_before_proceeding(data_dir: Path):
+    plan = {"clarification": None, "steps": [{
+        "id": "s1", "device": "dev1", "agent": None, "capability": "exec.run",
+        "args": {"command_id": "hostname"}, "depends_on": [], "purpose": "run",
+    }], "needs_followup": False}
+    app = create_app(data_dir, planner=FakePlanner([plan]))
+
+    class _FakeIn:
+        def __init__(self, items):
+            self._items = list(items)
+
+        def listen(self):
+            return self._items.pop(0) if self._items else ("", None)
+
+    class _FakeOut:
+        def __init__(self):
+            self.spoken: list[str] = []
+
+        def speak(self, text: str) -> None:
+            self.spoken.append(text)
+
+    with TestClient(app) as client:
+        admin = {"Authorization": f"Bearer {(data_dir / 'admin_token').read_text().strip()}"}
+        token = client.post("/v1/admin/enrollment-tokens", json={"tags": ["test"]}, headers=admin).json()["token"]
+        key = crypto.generate_identity()
+        pub = crypto.public_b64(key)
+        client.post("/v1/enroll", json={
+            "name": "dev1", "os": "windows", "token": token, "public_key": pub,
+            "proof": crypto.sign(key, {"purpose": "syrus-enroll", "name": "dev1", "public_key": pub}),
+            "capabilities": [{"name": "exec.run", "meta": {"commands": ["hostname"]}}],
+        })
+
+        out = _FakeOut()
+        hf = HandsFreeClient(
+            client, admin,
+            _FakeIn([("run hostname on dev1", None), ("deny", None)]),
+            out,
+        )
+        res = hf.run_turn()
+        assert res["action"] == "deny" and res["approved"] is False
+        assert any("Attention needed" in s and "hostname" in s for s in out.spoken)
+        assert any("Denied" in s for s in out.spoken)

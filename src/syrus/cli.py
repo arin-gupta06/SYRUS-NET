@@ -61,6 +61,8 @@ def _watch(c: Client, task: dict[str, Any], interactive: bool = True) -> int:
                 seen.add(a["id"])
                 print(f"\nApproval needed [{a['risk']} risk]: {a['capability']} {json.dumps(a['args'])}"
                       f"\n  device: {a['device_id']}  reason: {a['reason']}")
+                if a.get("plain_prompt"):
+                    print(f"  {a['plain_prompt']}")
                 if interactive and sys.stdin.isatty():
                     verb = "approve" if input("  approve? [y/N] ").strip().lower() == "y" else "deny"
                     c.call("POST", f"/v1/approvals/{a['id']}/{verb}")
@@ -326,6 +328,25 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0 if result["metrics"]["errors"] < len(records) else 2
 
 
+def cmd_voice(args: argparse.Namespace) -> int:
+    from .agent.voice_client import ConsoleSpeechInput, HandsFreeClient, WindowsSapiTTS
+    from .agent.voice_id import OwnerVoiceVerifier
+
+    c = Client(args)
+    verifier = OwnerVoiceVerifier(
+        voiceprint_path=Path(args.voiceprint).expanduser() if args.voiceprint else None,
+        model_path=Path(args.voice_model).expanduser() if args.voice_model else None,
+    )
+    hf = HandsFreeClient(c.http, dict(c.http.headers), ConsoleSpeechInput(), WindowsSapiTTS(), voice_id=verifier)
+    print("SYRUS hands-free voice loop ready (Ctrl+C to exit).")
+    while True:
+        try:
+            hf.run_turn()
+        except KeyboardInterrupt:
+            print("\nExiting voice loop.")
+            return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="syrus", description="SYRUS-NET private device network")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -472,6 +493,15 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("base")
     r.add_argument("candidate")
     s.set_defaults(fn=cmd_bench)
+
+    v = sub.add_parser("voice", help="interactive hands-free voice loop with plain-language approvals")
+    v.add_argument("--server", default=None)
+    v.add_argument("--data-dir", default=str(default_data_dir()))
+    v.add_argument("--token", default=None)
+    v.add_argument("--ca", default=None)
+    v.add_argument("--voiceprint", default=None, help="optional owner.npy speaker embedding")
+    v.add_argument("--voice-model", default=None, help="optional WeSpeaker ONNX model path")
+    v.set_defaults(fn=cmd_voice)
 
     args = p.parse_args(argv)
     return args.fn(args)
