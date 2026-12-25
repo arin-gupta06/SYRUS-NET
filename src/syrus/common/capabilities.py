@@ -84,6 +84,8 @@ CATALOG: dict[str, Capability] = {
         Capability("fs.list", "List a directory inside the device's allowed roots", "low", FsListArgs),
         Capability("fs.read", "Read a text file inside the device's allowed roots", "medium", FsReadArgs),
         Capability("net.tcp_check", "Test whether this device can open a TCP connection to host:port", "low", TcpCheckArgs),
+        Capability("net.wifi_info", "Read current Wi-Fi connection (SSID, signal) and local network interfaces", "low", SystemInfoArgs),
+        Capability("net.lan_devices", "List devices visible in this machine's local ARP/neighbor table", "low", SystemInfoArgs),
         Capability("exec.run", "Run a pre-approved command (by ID) from the device's allowlist", "high", ExecRunArgs),
         Capability("eera.status", "Read Eera's local product status", "low", SystemInfoArgs),
         Capability("eera.mcp.call", "Invoke an allowlisted Eera MCP tool inside the Eera product", "high", EeraMcpCallArgs),

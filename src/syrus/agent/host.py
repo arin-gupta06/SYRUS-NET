@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import platform
+import re
 import socket
 import subprocess
 import sys
@@ -69,6 +70,8 @@ class HostAdapter:
         caps: list[dict[str, Any]] = [
             {"name": "system.info", "meta": {}},
             {"name": "net.tcp_check", "meta": {}},
+            {"name": "net.wifi_info", "meta": {}},
+            {"name": "net.lan_devices", "meta": {}},
         ]
         if self.roots:
             roots = [str(r) for r in self.roots]
@@ -99,7 +102,10 @@ class HostAdapter:
             raise HostError(str(exc)) from exc
         handler = {
             "system.info": self._system_info, "fs.list": self._fs_list, "fs.read": self._fs_read,
-            "net.tcp_check": self._tcp_check, "exec.run": self._exec_run,
+            "net.tcp_check": self._tcp_check,
+            "net.wifi_info": self._net_wifi_info,
+            "net.lan_devices": self._net_lan_devices,
+            "exec.run": self._exec_run,
             "pilot.screen.capture": self._pilot_screen,
             "pilot.app.launch": self._pilot_launch,
             "pilot.ui.click": self._pilot_click,
@@ -168,6 +174,60 @@ class HostAdapter:
                         "latency_ms": round((time.monotonic() - start) * 1000, 1)}
         except OSError as exc:
             return {"host": host, "port": port, "reachable": False, "error": str(exc)}
+
+    def _net_wifi_info(self) -> dict[str, Any]:
+        interfaces: list[dict[str, Any]] = []
+        stats = psutil.net_if_stats()
+        for name, addrs in psutil.net_if_addrs().items():
+            st = stats.get(name)
+            ipv4 = [a.address for a in addrs if a.family == socket.AF_INET and not a.address.startswith("127.")]
+            if ipv4 or (st and st.isup):
+                interfaces.append({"name": name, "up": bool(st and st.isup), "ipv4": ipv4[:4]})
+
+        wifi: dict[str, Any] = {"connected": False}
+        if sys.platform == "win32":
+            try:
+                res = subprocess.run(["netsh", "wlan", "show", "interfaces"],
+                                     capture_output=True, text=True, timeout=5, shell=False)
+                if res.returncode == 0:
+                    for line in res.stdout.splitlines():
+                        if ":" not in line:
+                            continue
+                        k, v = [p.strip() for p in line.split(":", 1)]
+                        kl = k.lower()
+                        if kl == "state":
+                            wifi["state"] = v
+                            wifi["connected"] = v.lower() == "connected"
+                        elif kl == "ssid":
+                            wifi["ssid"] = v
+                        elif kl == "signal":
+                            wifi["signal"] = v
+                        elif kl == "radio type":
+                            wifi["radio"] = v
+                        elif kl == "channel":
+                            wifi["channel"] = v
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return {"wifi": wifi, "interfaces": interfaces[:16]}
+
+    def _net_lan_devices(self) -> dict[str, Any]:
+        devices: list[dict[str, str]] = []
+        cmd = ["arp", "-a"] if sys.platform == "win32" else ["ip", "neigh", "show"]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, shell=False)
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    m = re.search(
+                        r"(\d{1,3}(?:\.\d{1,3}){3})\s+([0-9a-fA-F:-]{11,17})\s+(\w+)",
+                        line,
+                    )
+                    if m:
+                        ip, mac, kind = m.group(1), m.group(2), m.group(3)
+                        if not ip.startswith(("224.", "239.", "255.")) and not mac.lower().startswith("ff-ff-ff"):
+                            devices.append({"ip": ip, "mac": mac.replace("-", ":").lower(), "type": kind.lower()})
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return {"count": len(devices), "devices": devices[:64]}
 
     def _exec_run(self, command_id: str) -> dict[str, Any]:
         argv = self.commands.get(command_id)

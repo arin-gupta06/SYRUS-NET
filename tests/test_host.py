@@ -44,3 +44,12 @@ def test_no_roots_means_no_fs_capabilities(tmp_path):
     assert "fs.read" not in h.offered()
     with pytest.raises(HostError):
         h.execute("fs.read", {"path": str(tmp_path)})
+
+
+def test_wifi_info_and_lan_devices_return_structured_output():
+    h = HostAdapter([], {})
+    assert {"net.wifi_info", "net.lan_devices"} <= h.offered()
+    wifi = h.execute("net.wifi_info", {})
+    assert "wifi" in wifi and "interfaces" in wifi
+    lan = h.execute("net.lan_devices", {})
+    assert "count" in lan and isinstance(lan["devices"], list)
