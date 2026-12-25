@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -701,6 +701,45 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
             )
         except VoicePermitError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/voice/tts", dependencies=[Depends(admin)])
+    async def voice_tts(body: dict[str, Any]):
+        text = str(body.get("text", "")).strip()[:1000]
+        if not text:
+            return Response(status_code=204)
+        try:
+            import edge_tts  # type: ignore[import-not-found]
+        except ImportError:
+            return Response(status_code=204)
+        voice_name = str(body.get("voice", "en-GB-RyanNeural"))
+        comm = edge_tts.Communicate(text, voice=voice_name, rate="-2%", pitch="-4Hz")
+        chunks = bytearray()
+        async for msg in comm.stream():
+            if msg.get("type") == "audio":
+                chunks.extend(msg["data"])
+        if not chunks:
+            return Response(status_code=204)
+        return Response(content=bytes(chunks), media_type="audio/mpeg")
+
+    @app.post("/v1/voice/transcribe", dependencies=[Depends(admin)])
+    async def voice_transcribe(body: dict[str, Any]):
+        b64 = str(body.get("pcm_f32_b64", ""))
+        if not b64 or len(b64) > 4 * 1024 * 1024:
+            raise HTTPException(400, "invalid or oversized audio payload")
+        try:
+            import base64
+            import numpy as np
+            from faster_whisper import WhisperModel  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise HTTPException(501, "faster-whisper not installed; run pip install -e '.[voice]'") from exc
+        raw = base64.b64decode(b64)
+        audio = np.frombuffer(raw, dtype=np.float32)
+        if len(audio) == 0:
+            return {"text": ""}
+        if getattr(app.state, "_whisper_model", None) is None:
+            app.state._whisper_model = WhisperModel("base.en", device="cpu", compute_type="int8")
+        segments, _ = app.state._whisper_model.transcribe(audio, beam_size=1, vad_filter=True)
+        return {"text": " ".join(s.text.strip() for s in segments).strip()}
 
     @app.get("/v1/audit", dependencies=[Depends(admin)])
     async def audit(limit: int = 100):

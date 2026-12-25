@@ -20,7 +20,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
-voice = ["sounddevice>=0.4", "faster-whisper>=1.0", "onnxruntime>=1.18", "numpy>=1.26"]
+voice = ["sounddevice>=0.4", "faster-whisper>=1.0", "onnxruntime>=1.18", "numpy>=1.26", "edge-tts>=6.1"]
 
 [project.scripts]
 syrus = "syrus.cli:main"

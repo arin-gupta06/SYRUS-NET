@@ -20,6 +20,7 @@ from ..common.capabilities import CATALOG
 from ..common.security import secure_path
 from ..common.net import InsecureEndpoint, validate_server_url, websocket_url
 from .host import HostAdapter, HostError
+from .pilot_win import WindowsPilotDriver
 from .replay import ReplayStore
 
 log = logging.getLogger("syrus.agent")
@@ -114,7 +115,16 @@ class Agent:
         secure_path(self.dir)
         self.device_id: str = self.cfg["device_id"]
         self.control_pub: str = self.cfg["control_public_key"]
-        self.host = HostAdapter(self.cfg.get("roots", []), self.cfg.get("commands", {}))
+        pilot_apps = self.cfg.get("pilot_apps") or {}
+        pilot_windows = self.cfg.get("pilot_windows") or []
+        pilot_driver = WindowsPilotDriver() if (sys.platform == "win32" and pilot_windows) else None
+        self.host = HostAdapter(
+            self.cfg.get("roots", []),
+            self.cfg.get("commands", {}),
+            pilot_apps=pilot_apps,
+            pilot_windows=pilot_windows,
+            pilot_driver=pilot_driver,
+        )
         agent_root = self.dir.resolve()
         for r in self.host.roots:
             if agent_root == r or agent_root.is_relative_to(r):

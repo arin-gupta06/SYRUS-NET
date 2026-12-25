@@ -310,7 +310,10 @@ class HostAdapter:
         if self.pilot_driver is None:
             raise HostError("no pilot driver configured")
         self._check_pilot_ready(window)
-        res = self.pilot_driver.click(window=window, x=x, y=y, button=button)
+        try:
+            res = self.pilot_driver.click(window=window, x=x, y=y, button=button)
+        except RuntimeError as exc:
+            raise HostError(str(exc)) from exc
         if self.idle_ms_fn() < MIN_USER_IDLE_MS:
             raise HostError("pilot aborted: user input detected during click")
         return res
@@ -319,7 +322,10 @@ class HostAdapter:
         if self.pilot_driver is None:
             raise HostError("no pilot driver configured")
         self._check_pilot_ready(window)
-        res = self.pilot_driver.type_text(window=window, text=text, press_enter=press_enter)
+        try:
+            res = self.pilot_driver.type_text(window=window, text=text, press_enter=press_enter)
+        except RuntimeError as exc:
+            raise HostError(str(exc)) from exc
         if self.idle_ms_fn() < MIN_USER_IDLE_MS:
             raise HostError("pilot aborted: user input detected during typing")
         return res

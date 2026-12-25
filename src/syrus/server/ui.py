@@ -332,14 +332,30 @@ function pickVoice(){
 }
 if('speechSynthesis' in window){window.speechSynthesis.onvoiceschanged=()=>{pickVoice()}}
 
-function speak(text,onDone){
+let currentAudio=null;
+async function speak(text,onDone){
   if(!text){if(onDone)onDone();return;}
   $('coreSpeech').textContent=text;
-  if(!ttsEnabled||!('speechSynthesis' in window)){
+  if(!ttsEnabled){
     isSpeaking=true;setCoreState('speaking',text);
     setTimeout(()=>{isSpeaking=false;setCoreState('observing');if(onDone)onDone()},Math.min(4000,Math.max(1200,text.length*45)));
     return;
   }
+  try{
+    if(currentAudio){currentAudio.pause();currentAudio=null}
+    const r=await fetch('/v1/voice/tts',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':csrf||''},body:JSON.stringify({text})});
+    if(r.status===200){
+      const url=URL.createObjectURL(await r.blob());
+      const audio=new Audio(url);
+      currentAudio=audio;
+      audio.onplay=()=>{isSpeaking=true;setCoreState('speaking',text)};
+      audio.onended=()=>{isSpeaking=false;speakLevel=0;URL.revokeObjectURL(url);setCoreState('observing');if(onDone)onDone()};
+      audio.onerror=()=>{isSpeaking=false;speakLevel=0;URL.revokeObjectURL(url);setCoreState('observing');if(onDone)onDone()};
+      await audio.play();
+      return;
+    }
+  }catch(e){}
+  if(!('speechSynthesis' in window)){if(onDone)onDone();return;}
   try{
     window.speechSynthesis.cancel();
     const u=new SpeechSynthesisUtterance(text);
@@ -419,23 +435,64 @@ $('sendAsk').onclick=()=>submitNaturalIntent($('askInput').value);
 $('askInput').onkeydown=e=>{if(e.key==='Enter')submitNaturalIntent($('askInput').value)};
 
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-let speechRec=null;
-if(SR){
+let speechRec=null, mediaRecState=null;
+
+async function startWhisperMic(){
+  if(mediaRecState){
+    mediaRecState.stop();
+    return;
+  }
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    const ctx=new AudioContext({sampleRate:16000});
+    const src=ctx.createMediaStreamSource(stream);
+    const proc=ctx.createScriptProcessor(4096,1,1);
+    const chunks=[];
+    let silentFrames=0, hadSpeech=false;
+    $('micBtn').classList.add('active');setCoreState('listening','Listening… (click mic to finish)');
+    const finish=async()=>{
+      if(!mediaRecState)return;
+      mediaRecState=null;
+      proc.disconnect();src.disconnect();stream.getTracks().forEach(t=>t.stop());ctx.close();
+      $('micBtn').classList.remove('active');setCoreState('thinking','Transcribing…');
+      const total=chunks.reduce((a,b)=>a+b.length,0);
+      const merged=new Float32Array(total);
+      let off=0;for(const c of chunks){merged.set(c,off);off+=c.length;}
+      const bytes=new Uint8Array(merged.buffer);
+      let bin='';for(let i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);
+      try{
+        const res=await api('/v1/voice/transcribe',{method:'POST',body:JSON.stringify({pcm_f32_b64:btoa(bin),sample_rate:16000})});
+        const text=(res.text||'').trim();
+        if(!text){setCoreState('observing','No speech detected.');return;}
+        if(pendingVoiceChallenge){await submitVoicePermitReply(text);}else{await submitNaturalIntent(text);}
+      }catch(e){speak('Microphone transcription error: '+e.message)}
+    };
+    proc.onaudioprocess=e=>{
+      const buf=e.inputBuffer.getChannelData(0);
+      chunks.push(new Float32Array(buf));
+      let rms=0;for(let i=0;i<buf.length;i++)rms+=buf[i]*buf[i];
+      rms=Math.sqrt(rms/buf.length);
+      if(rms>0.015){hadSpeech=true;silentFrames=0;}
+      else if(hadSpeech){silentFrames++;if(silentFrames>6)finish();}
+      if(chunks.length>60)finish();
+    };
+    src.connect(proc);proc.connect(ctx.destination);
+    mediaRecState={stop:finish};
+  }catch(e){$('micBtn').classList.remove('active');speak('Microphone access denied: '+e.message)}
+}
+
+if(SR && !/Electron/i.test(navigator.userAgent)){
   speechRec=new SR(); speechRec.lang='en-US'; speechRec.interimResults=false;
   speechRec.onstart=()=>{$('micBtn').classList.add('active');setCoreState('listening','Listening…')};
   speechRec.onend=()=>{$('micBtn').classList.remove('active');if(coreMode==='listening')setCoreState('observing')};
   speechRec.onresult=async e=>{
     const text=e.results[0][0].transcript;
-    if(pendingVoiceChallenge){
-      await submitVoicePermitReply(text);
-    }else{
-      await submitNaturalIntent(text);
-    }
+    if(pendingVoiceChallenge){await submitVoicePermitReply(text);}else{await submitNaturalIntent(text);}
   };
   $('micBtn').onclick=()=>{try{speechRec.start()}catch(e){}};
 }else{
-  $('micBtn').title='Browser SpeechRecognition unavailable (use syrus voice --mic)';
-  $('micBtn').onclick=()=>speak('Use syrus voice --mic in your terminal for Whisper microphone capture.');
+  speechRec={start:startWhisperMic};
+  $('micBtn').onclick=startWhisperMic;
 }
 
 async function submitVoicePermitReply(text){

@@ -8,11 +8,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from syrus.agent.host import HostAdapter, HostError
+from syrus.agent.pilot_win import WindowsPilotDriver
 from syrus.agent.voice_client import HandsFreeClient, MicWhisperSpeechInput
 from syrus.agent.voice_id import OwnerVoiceVerifier, cosine_similarity
 from syrus.common import crypto
 from syrus.common.security import is_sensitive_path
 from syrus.server.app import create_app
+from syrus.server.fastpath import match_fastpath
 
 from conftest import FakePlanner
 
@@ -198,3 +200,30 @@ def test_mic_whisper_input_and_voice_enrollment_errors(monkeypatch, tmp_path: Pa
     v = OwnerVoiceVerifier(model_path=tmp_path / "missing.onnx")
     with pytest.raises(FileNotFoundError):
         v.embed_audio(fake_audio)
+
+
+def test_fastpath_routes_unambiguous_network_and_system_queries():
+    reg = {"devices": [{"name": "laptop", "online": True, "capabilities": [
+        {"name": "system.info"}, {"name": "net.wifi_info"}, {"name": "net.lan_devices"},
+    ]}]}
+    assert match_fastpath("get me wifi details", reg)["steps"][0]["capability"] == "net.wifi_info"
+    assert match_fastpath("list connected devices on my network", reg)["steps"][0]["capability"] == "net.lan_devices"
+    assert match_fastpath("check cpu and ram specs", reg)["steps"][0]["capability"] == "system.info"
+    # Complex/multi-step or write requests fall back to the LLM planner
+    assert match_fastpath("check wifi and read notes.txt", reg) is None
+    assert match_fastpath("open notepad", reg) is None
+
+
+def test_windows_pilot_driver_foreground_guard_and_voice_endpoints(data_dir: Path, monkeypatch):
+    import syrus.agent.pilot_win as pw
+
+    monkeypatch.setattr(pw, "foreground_window_title", lambda: "Other Window")
+    drv = WindowsPilotDriver()
+    with pytest.raises(RuntimeError, match="foreground window"):
+        drv._require_foreground("Notepad")
+
+    app = create_app(data_dir, planner=FakePlanner())
+    with TestClient(app) as client:
+        admin = {"Authorization": f"Bearer {(data_dir / 'admin_token').read_text().strip()}"}
+        assert client.post("/v1/voice/tts", json={"text": ""}, headers=admin).status_code == 204
+        assert client.post("/v1/voice/transcribe", json={"pcm_f32_b64": ""}, headers=admin).status_code == 400

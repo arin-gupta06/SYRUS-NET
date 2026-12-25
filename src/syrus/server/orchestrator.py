@@ -13,6 +13,7 @@ from .db import Database
 from .feedback import render_observations
 from .hub import Hub
 from ..common.security import is_sensitive_path
+from .fastpath import match_fastpath
 from .planner import PlanPayload, PlannerError
 from .policy import Decision, PolicyEngine
 from pydantic import ValidationError
@@ -467,6 +468,10 @@ class Orchestrator:
         if timeout <= 0:
             raise PlannerError(f"task exceeded its {task['budget']['max_duration_s']}s time budget")
         kwargs: dict[str, Any] = {"observations": observations} if observations else {}
+        if not observations and not feedback and previous_plan is None and not task.get("context"):
+            fast = match_fastpath(task["intent"], self.registry_view())
+            if fast is not None:
+                return fast
         intent = task["intent"]
         if task.get("context") and not observations:
             ctx_lines = "\n".join(f"{m['role']}: {m['content']}" for m in task["context"])
