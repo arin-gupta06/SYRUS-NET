@@ -102,8 +102,12 @@ def validate_record(record: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f"line {line}: completion is not a valid SYRUS plan: {exc}") from exc
     if payload.clarification and payload.steps:
         raise ValueError(f"line {line}: clarification and steps cannot both be present")
-    if not payload.clarification and not payload.steps:
+    followup_round = any("UNTRUSTED_TOOL_OUTPUT" in m["content"] for m in prompt if m["role"] == "user")
+    if not payload.clarification and not payload.steps and not followup_round:
+        # An empty plan means "the request is complete", which only makes sense after results.
         raise ValueError(f"line {line}: plan has neither clarification nor steps")
+    if payload.needs_followup and not payload.steps:
+        raise ValueError(f"line {line}: needs_followup requires at least one step")
     for step in payload.steps:
         if (step.device is None) == (step.agent is None):
             raise ValueError(f"line {line}: step {step.id} must target exactly one device or agent")
@@ -263,7 +267,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--train-file", type=Path, default=Path("training/data/train.jsonl"))
     p.add_argument("--eval-file", type=Path, default=None, help="held-out JSONL; preferred over a random split")
     p.add_argument("--output-dir", type=Path, default=Path("training/output/syrus-qwen3-8b-qlora"))
-    p.add_argument("--max-length", type=int, default=2048)
+    # Planner prompts (instructions + registry + step observations) reach ~2.3k tokens.
+    p.add_argument("--max-length", type=int, default=3072)
     p.add_argument("--validation-split", type=float, default=0.05,
                    help="used only when --eval-file is absent; set 0 to disable evaluation")
     p.add_argument("--epochs", type=float, default=3.0)
@@ -284,6 +289,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume-from-checkpoint", default=None)
     p.add_argument("--attn-implementation", default="sdpa", choices=["sdpa", "eager", "flash_attention_2"])
     p.add_argument("--dry-run", action="store_true", help="validate and tokenize without loading the model or GPU")
+    p.add_argument("--validate-only", action="store_true",
+                   help="offline check: schema, leakage and length estimate; needs no network, tokenizer or GPU")
     p.add_argument("--allow-no-eval", action="store_true",
                    help="permit training without held-out evaluation; not recommended")
     return p
@@ -316,6 +323,21 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("training set is empty")
 
     print(f"Validated {len(train_split)} train and {len(eval_records)} evaluation examples.")
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from leakcheck import benchmark_leaks
+    leaks = benchmark_leaks(train_split + eval_records)
+    if leaks:
+        raise SystemExit("dataset overlaps the planner benchmark (results would not be comparable):\n  "
+                         + "\n  ".join(leaks[:10]))
+    print("Benchmark contamination check passed.")
+    if args.validate_only:
+        chars = [sum(len(m["content"]) for m in r["prompt"] + r["completion"]) for r in train_split]
+        est = max(chars) // 3   # rough upper estimate of tokens without a tokenizer
+        print(f"Longest example ~{est} tokens (estimate). Limit is {args.max_length}.")
+        if est > args.max_length:
+            raise SystemExit("some examples may exceed --max-length; run --dry-run with the tokenizer")
+        print("Validation passed (offline, CPU only). No tokenizer, model or GPU was used.")
+        return 0
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision, trust_remote_code=False)

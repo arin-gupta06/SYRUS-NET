@@ -15,13 +15,15 @@ training needs a reviewed dataset built from the benchmark's actual failure case
 - Validates every completion against `syrus.server.planner.PlanPayload`, the same
   schema used by the running planner.
 - Rejects truncated examples instead of silently cutting off JSON.
-- Detects exact train/evaluation prompt leakage.
+- Detects exact train/evaluation prompt leakage and benchmark contamination (`leakcheck.py`).
 - Saves the adapter, tokenizer, metrics and dataset/schema hashes.
 
 ## Files
 
-- `finetune_syrus.py` — QLoRA supervised fine-tuning.
+- `finetune_syrus.py` — QLoRA supervised fine-tuning (with `--validate-only` and `--dry-run`).
 - `generate_dataset.py` — deterministic synthetic dataset generator.
+- `leakcheck.py` — checks training/eval JSONL files for exact, near-duplicate, or observation leaks from `syrus.bench`.
+- `export_gguf.py` — merges a trained LoRA adapter into the bf16 base, converts/quantizes to GGUF via `llama.cpp`, and writes an Ollama `Modelfile`.
 - `evaluate_model.py` — held-out planning benchmark for Ollama models.
 - `data/train.jsonl`, `data/eval.jsonl`, `data/manifest.json` — generated dataset.
 - `data/smoke_test.jsonl` — pipeline smoke test only.
@@ -34,9 +36,18 @@ python training/generate_dataset.py
 
 The generator uses the production planner prompt, schema and capability validators.
 Train and evaluation use different device/agent names and disjoint scenario
-families. It writes `training/data/train.jsonl`, `eval.jsonl` and a manifest with
-file hashes. These are synthetic examples for bootstrapping; review and expand them
-with real, non-sensitive operational cases before production training.
+families, including multi-step follow-up rounds (`needs_followup` and
+`UNTRUSTED_TOOL_OUTPUT`), prompt-injection refusal, path-escape refusal,
+policy-derived untrusted execution, and implicit target resolution. It writes
+`training/data/train.jsonl`, `eval.jsonl` and a manifest with file hashes.
+These are synthetic examples for bootstrapping; review and expand them with
+real, non-sensitive operational cases before production training.
+
+Check a dataset for benchmark contamination:
+
+```bash
+python training/leakcheck.py training/data/train.jsonl training/data/eval.jsonl
+```
 
 ## Benchmark before training
 
@@ -63,7 +74,7 @@ JSONL, one object per line:
     {"role": "user", "content": "user request"}
   ],
   "completion": [
-    {"role": "assistant", "content": "{\"clarification\":null,\"steps\":[]}"}
+    {"role": "assistant", "content": "{\"clarification\":null,\"steps\":[],\"needs_followup\":false}"}
   ]
 }
 ```
@@ -93,6 +104,19 @@ pip install -e .
 ```
 
 ## Validate first (no GPU)
+
+Offline validation (no network, tokenizer or GPU — checks schema, split overlap,
+benchmark contamination and length estimates):
+
+```bash
+python training/finetune_syrus.py \
+  --train-file training/data/train.jsonl \
+  --eval-file training/data/eval.jsonl \
+  --validate-only
+```
+
+Full tokenization dry-run (downloads tokenizer, checks `--max-length` without
+loading model weights):
 
 ```bash
 python training/finetune_syrus.py \
@@ -137,21 +161,44 @@ python training/finetune_syrus.py \
   --resume-from-checkpoint training/output/syrus-qwen3-8b-qlora/checkpoint-200
 ```
 
-## Output and deployment
+## Output, GGUF export and deployment
 
 `training/output/syrus-qwen3-8b-qlora/adapter` contains the LoRA adapter, tokenizer,
 metrics and `syrus_run.json`. It is not a merged model.
 
+To export for Ollama (which requires a merged GGUF rather than an `ADAPTER` line),
+run `export_gguf.py` on the training machine with a local `Qwen/Qwen3-8B` snapshot
+and a `llama.cpp` checkout:
+
+```bash
+python training/export_gguf.py \
+  --adapter training/output/syrus-qwen3-8b-qlora/adapter \
+  --base-model-dir /path/to/Qwen3-8B \
+  --llama-cpp /path/to/llama.cpp \
+  --tag syrus-planner:qlora \
+  --dry-run
+```
+
+Remove `--dry-run` to merge, convert, quantize (`Q4_K_M` by default) and write
+`Modelfile`, then register and benchmark it with:
+
+```bash
+ollama create syrus-planner:qlora -f training/output/gguf/Modelfile
+syrus bench run --model qwen3:8b
+syrus bench run --model syrus-planner:qlora
+syrus bench compare bench-results/<base>.json bench-results/<tag>.json
+```
+
 Before deployment:
 
-1. Run the same held-out benchmark against the untouched base model and the adapter.
+1. Run the same held-out benchmark against the untouched base model and the exported tag.
 2. Compare plan validity, tool-call validity, device selection, permission compliance,
    hallucinated capabilities, recovery quality and latency.
-3. Keep the adapter only if it improves the target metrics without weakening safety.
+3. Keep the adapter/model only if it improves the target metrics without weakening safety.
 4. Verify the base model license and record the exact checkpoint, revision, dataset
    version and training arguments.
 
-The script intentionally does not merge or deploy the adapter. Deployment is a
+`finetune_syrus.py` intentionally does not merge or deploy the adapter. Deployment is a
 separate gated step after evaluation.
 
 ## Sources for the training approach
