@@ -9,7 +9,7 @@ import re
 from typing import Any
 
 _COMPLEX_RE = re.compile(
-    r"\b(and|then|after|if|read|write|open|launch|click|type|run|exec|eera|file|folder)\b",
+    r"\b(then|after|if|read|write|open|launch|click|type|run|exec|eera|file|folder)\b",
     re.IGNORECASE,
 )
 _WIFI_RE = re.compile(r"\b(wi-?fi|ssid|signal|wireless|network details?)\b", re.IGNORECASE)
