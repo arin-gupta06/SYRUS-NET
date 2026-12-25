@@ -396,7 +396,10 @@ function pushHistory(role,content){
 
 function summarizeTaskResult(t){
   if(t.clarification)return t.clarification;
-  if(t.status!=='completed')return `Task ${t.status}: ${t.error||'stopped'}`;
+  if(t.status!=='completed'){
+    const stepErr=(t.steps||[]).map(s=>s.error).find(Boolean);
+    return stepErr?`Failed: ${stepErr}`:`Task ${t.status}: ${t.error||'stopped'}`;
+  }
   const parts=[];
   for(const s of (t.steps||[])){
     const r=s.result; if(!r)continue;

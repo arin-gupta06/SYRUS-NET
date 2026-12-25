@@ -386,7 +386,6 @@ class HostAdapter:
         argv = self.pilot_apps.get(app_id)
         if argv is None:
             raise HostError(f"application '{app_id}' is not in this device's pilot allowlist")
-        self._check_pilot_ready(None)
         try:
             proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                     stdin=subprocess.DEVNULL, shell=False)
