@@ -69,7 +69,7 @@ async function ensureOllama() {
       if (await checkHttp("http://127.0.0.1:11434/api/tags")) return;
       await new Promise((r) => setTimeout(r, 250));
     }
-  } catch (_) {}
+  } catch (_) { }
 }
 
 async function ensureServer() {
@@ -127,7 +127,7 @@ function autoSignIn() {
         btn.click();
       }
     })();
-  `).catch(() => {});
+  `).catch(() => { });
 }
 
 function createWindow() {
@@ -147,7 +147,8 @@ function createWindow() {
 
   mainWindow.loadURL(SERVER_URL);
   mainWindow.webContents.on("did-finish-load", () => {
-    setTimeout(autoSignIn, 350);
+    autoSignIn();
+    setTimeout(autoSignIn, 600);
   });
   mainWindow.on("close", (e) => {
     if (!isQuitting) {
