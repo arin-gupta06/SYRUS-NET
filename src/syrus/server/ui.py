@@ -662,24 +662,17 @@ document.addEventListener('click',async e=>{
   const tb=$('themeBtn');
   if(tb){tb.onclick=()=>{theme=theme==='crimson'?'cyan':'crimson';document.body.classList.toggle('theme-cyan',theme==='cyan');tb.textContent=theme==='crimson'?'Crimson':'Cyan';};}
 
-  // Fibonacci sphere of 185 neurons + nearest-neighbor synapse edges
-  const N=185, neurons=[], edges=[];
+  // Dense Fibonacci sphere of 340 glowing neural particles (no wireframe lines)
+  const N=340, neurons=[];
   const golden=Math.PI*(3-Math.sqrt(5));
   for(let i=0;i<N;i++){
     const y=1-(i/(N-1))*2;
     const r=Math.sqrt(Math.max(0,1-y*y));
     const th=golden*i;
-    neurons.push({x:Math.cos(th)*r,y,z:Math.sin(th)*r,phase:i*0.47});
-  }
-  for(let i=0;i<N;i++){
-    for(let j=i+1;j<N;j++){
-      const dx=neurons[i].x-neurons[j].x, dy=neurons[i].y-neurons[j].y, dz=neurons[i].z-neurons[j].z;
-      const d2=dx*dx+dy*dy+dz*dz;
-      if(d2<0.105) edges.push([i,j]);
-    }
+    neurons.push({x:Math.cos(th)*r,y,z:Math.sin(th)*r,phase:i*0.37,size:0.7+(i%5)*0.18});
   }
 
-  let t=0;
+  let t=0, smoothDistort=0.025, smoothSpeak=0;
   function colors(){
     if(coreMode==='attention') return {rgb:'251,191,36',hot:'254,243,199',hex:'#fbbf24'};
     if(coreMode==='listening') return {rgb:'45,212,191',hot:'204,251,241',hex:'#2dd4bf'};
@@ -689,15 +682,17 @@ document.addEventListener('click',async e=>{
 
   function frame(){
     t+=0.015;
-    if(isSpeaking){speakLevel=Math.max(0.32,speakLevel*0.86+(Math.sin(t*17)*0.35+0.48)*0.24)}
-    else{speakLevel*=0.86}
+    if(isSpeaking){speakLevel=Math.max(0.28,speakLevel*0.88+(Math.sin(t*11)*0.28+0.48)*0.2)}
+    else{speakLevel*=0.9}
+    smoothSpeak+=(speakLevel-smoothSpeak)*0.09;
 
     const cx=CW/2, cy=CH/2;
     ctx.clearRect(0,0,CW,CH);
     const col=colors();
-    const speed=coreMode==='thinking'?2.3:isSpeaking?1.85:coreMode==='listening'?1.4:0.55;
-    const baseR=104*(isSpeaking?1+speakLevel*0.1:coreMode==='listening'?1+Math.sin(t*5)*0.03:1+Math.sin(t*1.6)*0.016);
-    const distort=isSpeaking?(0.09+speakLevel*0.18):coreMode==='listening'?0.06:coreMode==='thinking'?0.075:0.028;
+    const speed=coreMode==='thinking'?1.85:isSpeaking?1.35:coreMode==='listening'?1.15:0.5;
+    const baseR=104*(1+smoothSpeak*0.085+Math.sin(t*1.5)*0.014);
+    const targetDistort=isSpeaking?(0.065+smoothSpeak*0.13):coreMode==='listening'?0.05:coreMode==='thinking'?0.06:0.022;
+    smoothDistort+=(targetDistort-smoothDistort)*0.07;
 
     // Deep atmospheric aura
     const amb=ctx.createRadialGradient(cx,cy,8,cx,cy,baseR*1.95);
@@ -736,45 +731,35 @@ document.addEventListener('click',async e=>{
     ctx.strokeStyle=`rgba(${col.rgb},${isSpeaking?0.45:0.22})`;ctx.lineWidth=1.1;ctx.stroke();
     ctx.restore();
 
-    // Project 3D neurons with live organic distortion
-    const ax=0.35+t*0.22*speed, ay=t*0.48*speed;
+    // Project 3D neural particles with smooth organic wave distortion
+    const ax=0.35+t*0.18*speed, ay=t*0.42*speed;
     const c1=Math.cos(ax),s1=Math.sin(ax),c2=Math.cos(ay),s2=Math.sin(ay);
     const proj=neurons.map(n=>{
-      const w=Math.sin(n.x*4+t*2.8*speed)*Math.cos(n.y*4-t*2.2*speed)+Math.sin(n.z*5+t*3.6*speed+n.phase)*0.5;
-      const rr=baseR*(1+w*distort);
+      const w=Math.sin(n.x*2.6+t*1.6*speed)*Math.cos(n.y*2.4-t*1.3*speed)+Math.sin(n.z*3.1+t*1.9*speed+n.phase*0.3)*0.4;
+      const rr=baseR*(1+w*smoothDistort);
       let x=n.x*rr, y=n.y*rr, z=n.z*rr;
       let y1=y*c1-z*s1, z1=y*s1+z*c1;
       let x2=x*c2+z1*s2, z2=-x*s2+z1*c2;
       const sc=360/(360+z2);
-      return {x:cx+x2*sc,y:cy+y1*sc,z:z2,depth:1-Math.min(1,Math.max(0,(z2+baseR)/(baseR*2)))};
+      return {x:cx+x2*sc,y:cy+y1*sc,z:z2,depth:1-Math.min(1,Math.max(0,(z2+baseR)/(baseR*2))),size:n.size};
     });
 
     // Molten plasma heart
-    const heartR=(26+speakLevel*14)*(1+Math.sin(t*5)*0.06);
+    const heartR=(26+smoothSpeak*14)*(1+Math.sin(t*3.2)*0.045);
     const heart=ctx.createRadialGradient(cx,cy,1,cx,cy,heartR*2.2);
-    heart.addColorStop(0,`rgba(255,255,255,${isSpeaking?0.95:0.75})`);
-    heart.addColorStop(0.28,`rgba(${col.hot},${isSpeaking?0.85:0.55})`);
-    heart.addColorStop(0.55,`rgba(${col.rgb},${isSpeaking?0.48:0.25})`);
+    heart.addColorStop(0,`rgba(255,255,255,${isSpeaking?0.92:0.72})`);
+    heart.addColorStop(0.28,`rgba(${col.hot},${isSpeaking?0.8:0.52})`);
+    heart.addColorStop(0.55,`rgba(${col.rgb},${isSpeaking?0.44:0.24})`);
     heart.addColorStop(1,'rgba(0,0,0,0)');
     ctx.fillStyle=heart;ctx.beginPath();ctx.arc(cx,cy,heartR*2.2,0,Math.PI*2);ctx.fill();
 
-    // Additive razor-thin synapse filaments
+    // Pure glowing 3D particle globe (no connecting wireframe lines)
     ctx.save();
     ctx.globalCompositeOperation='lighter';
-    ctx.lineWidth=0.72;
-    for(let k=0;k<edges.length;k++){
-      const [i,j]=edges[k];
-      const a=proj[i],b=proj[j];
-      const d=(a.depth+b.depth)*0.5;
-      const spark=Math.sin(t*6.5+k*0.91)>0.94?(isSpeaking?0.55:0.3):0;
-      ctx.strokeStyle=spark>0?`rgba(${col.hot},${Math.min(0.95,d*0.5+spark)})`:`rgba(${col.rgb},${0.06+d*(isSpeaking?0.42:0.26)})`;
-      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
-    }
-
-    // Glowing neuron nodes
     for(const p of proj){
-      const r=0.8+p.depth*(isSpeaking?1.9:1.35);
-      ctx.fillStyle=p.depth>0.68?`rgba(${col.hot},${0.45+p.depth*0.5})`:`rgba(${col.rgb},${0.2+p.depth*0.55})`;
+      const r=p.size*(0.55+p.depth*(isSpeaking?1.15:0.85));
+      const a=(0.18+p.depth*0.72)*(isSpeaking?1.1:0.95);
+      ctx.fillStyle=p.depth>0.72?`rgba(${col.hot},${Math.min(1,a)})`:`rgba(${col.rgb},${Math.min(0.9,a*0.88)})`;
       ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();
     }
     ctx.restore();
