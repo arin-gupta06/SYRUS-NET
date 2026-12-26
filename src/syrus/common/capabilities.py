@@ -103,6 +103,37 @@ class PilotApprovedArgs(PilotTaskArgs):
     approved: dict[str, Any] = Field(description="The exact paused action the owner approved")
 
 
+class MailListArgs(_Args):
+    query: str = Field(default="", max_length=200, description="Gmail search, e.g. 'from:boss is:unread'")
+    max_results: int = Field(default=10, ge=1, le=25)
+
+
+class MailReadArgs(_Args):
+    message_id: str = Field(min_length=6, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class MailSendArgs(_Args):
+    to: list[str] = Field(min_length=1, max_length=10)
+    cc: list[str] = Field(default_factory=list, max_length=10)
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=8000)
+
+
+class CalendarListArgs(_Args):
+    days: int = Field(default=1, ge=1, le=14, description="How many days from today")
+    max_results: int = Field(default=20, ge=1, le=50)
+
+
+class CalendarCreateArgs(_Args):
+    title: str = Field(min_length=1, max_length=200)
+    start: str = Field(min_length=10, max_length=40, description="ISO date-time, e.g. 2026-12-30T13:00")
+    end: str = Field(min_length=10, max_length=40, description="ISO date-time")
+    timezone: str = Field(default="Asia/Kolkata", max_length=60, pattern=r"^[A-Za-z_/+-]+$")
+    location: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=2000)
+    attendees: list[str] = Field(default_factory=list, max_length=10)
+
+
 @dataclass(frozen=True)
 class Capability:
     name: str
@@ -140,6 +171,18 @@ CATALOG: dict[str, Capability] = {
         Capability("pilot.task", "Do an everyday task on the device's screen (open apps/sites, click, "
                    "type, play, search). Risky steps pause for the owner automatically", "low",
                    PilotTaskArgs),
+        # Gmail / Calendar (OAuth on the device). Reading is medium: it exposes personal data,
+        # so it asks unless the owner grants it. Sending and creating are high: always asked,
+        # never covered by a grant, and the approval binds the exact message or event.
+        Capability("mail.list", "List recent Gmail messages (from, subject, snippet), optional Gmail search",
+                   "medium", MailListArgs),
+        Capability("mail.read", "Read one Gmail message by id", "medium", MailReadArgs),
+        Capability("mail.send", "Send an email from the owner's Gmail (always asks the owner first)",
+                   "high", MailSendArgs),
+        Capability("calendar.list", "List the owner's Google Calendar events from today", "medium",
+                   CalendarListArgs),
+        Capability("calendar.create", "Create a Google Calendar event (always asks the owner first)",
+                   "high", CalendarCreateArgs),
         Capability("pilot.approved", "Continue a pilot task with one action the owner approved",
                    "medium", PilotApprovedArgs),
         Capability("pilot.approved_strong", "Continue a pilot task with one payment/removal action "

@@ -61,6 +61,21 @@ def format_approval_prompt(approval: dict[str, Any]) -> str:
         detail = "lock your workstation"
     elif cap == "system.clipboard":
         detail = "read your clipboard"
+    elif cap == "mail.send":
+        to = ", ".join(args.get("to") or [])
+        cc = f" (cc {', '.join(args['cc'])})" if args.get("cc") else ""
+        return (f"I'm about to send an email to {to}{cc}. Subject: {args.get('subject', '')}. "
+                f"Message: {str(args.get('body', ''))[:1500]} Say allow to send it, or deny.")
+    elif cap == "calendar.create":
+        guests = args.get("attendees") or []
+        who = f", inviting {', '.join(guests)}" if guests else ""
+        where = f" at {args['location']}" if args.get("location") else ""
+        return (f"I'm about to add \"{args.get('title', '')}\" to your calendar from "
+                f"{args.get('start', '')} to {args.get('end', '')}{where}{who}. Say allow or deny.")
+    elif cap in ("mail.list", "mail.read"):
+        detail = "read your email" + (f" matching '{args.get('query')}'" if args.get("query") else "")
+    elif cap == "calendar.list":
+        detail = f"read your calendar for the next {args.get('days', 1)} day(s)"
     elif cap in ("pilot.approved", "pilot.approved_strong"):
         pending = args.get("approved") or {}
         prompt = str(pending.get("prompt") or f"do: {pending.get('label', 'a pilot action')}")

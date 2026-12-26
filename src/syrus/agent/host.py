@@ -60,7 +60,10 @@ class HostAdapter:
         pilot_driver: Any = None,
         idle_ms_fn: Callable[[], int] | None = None,
         pilot_runner: Callable[..., dict[str, Any]] | None = None,
+        google: Any = None,
     ):
+        # google: a GoogleConnector (Gmail/Calendar), only offered once signed in.
+        self.google = google
         # pilot_runner(request, max_actions, max_seconds, history, approved) -> outcome dict.
         # It runs the effect-gated look -> act loop on this device (see pilot_loop.py).
         self.pilot_runner = pilot_runner
@@ -103,6 +106,9 @@ class HostAdapter:
                     {"name": "pilot.ui.click", "meta": {"windows": self.pilot_windows[:8]}},
                     {"name": "pilot.ui.type", "meta": {"windows": self.pilot_windows[:8]}},
                 ]
+        if self.google is not None and self.google.available():
+            caps += [{"name": n, "meta": {}} for n in
+                     ("mail.list", "mail.read", "mail.send", "calendar.list", "calendar.create")]
         if self.pilot_runner is not None:
             caps += [{"name": "pilot.task", "meta": {"autonomous": "everyday steps only"}},
                      {"name": "pilot.approved", "meta": {}},
@@ -137,11 +143,24 @@ class HostAdapter:
             "pilot.app.launch": self._pilot_launch,
             "pilot.ui.click": self._pilot_click,
             "pilot.ui.type": self._pilot_type,
+            "mail.list": lambda **a: self._google("mail_list", a),
+            "mail.read": lambda **a: self._google("mail_read", a),
+            "mail.send": lambda **a: self._google("mail_send", a),
+            "calendar.list": lambda **a: self._google("calendar_list", a),
+            "calendar.create": lambda **a: self._google("calendar_create", a),
             "pilot.task": self._pilot_task,
             "pilot.approved": lambda **a: self._pilot_task(**a, _tier="confirm"),
             "pilot.approved_strong": lambda **a: self._pilot_task(**a, _tier="strong"),
         }[capability]
         return handler(**args)
+
+    def _google(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.google is None:
+            raise HostError("Google is not connected on this device")
+        try:
+            return getattr(self.google, method)(**args)
+        except Exception as exc:  # GoogleError and client errors carry safe messages
+            raise HostError(str(exc)[:300]) from exc
 
     def _pilot_task(self, request: str, max_actions: int, max_seconds: int,
                     history: list[str], approved: dict[str, Any] | None = None,

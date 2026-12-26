@@ -268,6 +268,34 @@ def cmd_failover(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_google(args: argparse.Namespace) -> int:
+    from .agent import google_conn as g
+
+    gdir = Path(args.dir).expanduser() if args.dir else g.default_dir()
+    try:
+        if args.google_cmd == "login":
+            token = g.login(gdir, open_browser=not args.no_browser)
+            print(f"Connected. Token saved (owner-only) to {token}")
+            print("Restart `syrus agent run` so this device offers mail.* and calendar.* .")
+        elif args.google_cmd == "status":
+            conn = g.GoogleConnector(gdir)
+            mail = conn.mail_list(max_results=3)
+            cal = conn.calendar_list(days=1)
+            print(f"Gmail OK: {mail['count']} recent messages readable.")
+            for m in mail["messages"]:
+                print(f"  - {m['from'][:40]} | {m['subject'][:60]}")
+            print(f"Calendar OK: {cal['count']} event(s) today.")
+            for e in cal["events"]:
+                print(f"  - {e['start']} {e['title'][:60]}")
+        else:
+            (gdir / "token.json").unlink(missing_ok=True)
+            print("Local token deleted. Also remove SYRUS-NET at myaccount.google.com -> Security -> "
+                  "Third-party apps to revoke it on Google's side.")
+    except g.GoogleError as exc:
+        sys.exit(str(exc))
+    return 0
+
+
 def cmd_overlay(args: argparse.Namespace) -> int:
     from .common.wireguard import OverlayError
     from .server.overlay import init_overlay
@@ -493,6 +521,17 @@ def main(argv: list[str] | None = None) -> int:
         r = fsub.add_parser(verb, help=text)
         r.add_argument("--data-dir", default=str(default_data_dir()))
     s.set_defaults(fn=cmd_failover)
+
+    s = sub.add_parser("google", help="connect Gmail and Google Calendar on this device")
+    gsub = s.add_subparsers(dest="google_cmd", required=True)
+    r = gsub.add_parser("login", help="one-time browser sign-in (OAuth); token stays on this machine")
+    r.add_argument("--dir", default=None, help="folder with client_secret.json (default ~/.syrus/google)")
+    r.add_argument("--no-browser", action="store_true", help="print the sign-in URL instead")
+    r = gsub.add_parser("status", help="check the connection by reading inbox and today's calendar")
+    r.add_argument("--dir", default=None)
+    r = gsub.add_parser("logout", help="delete the local token (also remove access in your Google account)")
+    r.add_argument("--dir", default=None)
+    s.set_defaults(fn=cmd_google)
 
     s = sub.add_parser("overlay", help="WireGuard overlay setup on the control-plane host")
     osub = s.add_subparsers(dest="overlay_cmd", required=True)

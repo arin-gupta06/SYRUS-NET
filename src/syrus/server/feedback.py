@@ -34,6 +34,12 @@ OUTPUT_FIELDS: dict[str, tuple[str, ...]] = {
     "net.tcp_check": ("host", "port", "reachable", "latency_ms", "error"),
     "exec.run": ("command_id", "exit_code", "stdout", "stderr"),
     "eera.status": ("status", "version", "healthy"),
+    # Mail and calendar text is redacted on the device and stays untrusted data here.
+    "mail.list": ("query", "count", "messages"),
+    "mail.read": ("id", "from", "to", "subject", "date", "body", "truncated"),
+    "calendar.list": ("from", "to", "count", "events"),
+    "mail.send": ("sent", "to", "subject"),
+    "calendar.create": ("created", "title", "start", "end"),
 }
 ENTRY_FIELDS = ("name", "type", "size")
 

@@ -143,6 +143,7 @@ class Agent:
             pilot_windows=pilot_windows,
             pilot_driver=pilot_driver,
             pilot_runner=self._make_pilot_runner(pilot_apps),
+            google=self._make_google(),
         )
         agent_root = self.dir.resolve()
         for r in self.host.roots:
@@ -155,6 +156,25 @@ class Agent:
         self._running: set[str] = set()
         self._session_ready = False
         self._stop = asyncio.Event()
+
+    def _make_google(self) -> Any:
+        """Gmail/Calendar connector if this device has signed in (`syrus google login`)."""
+        if self.cfg.get("google", True) is False:
+            return None
+        try:
+            from .google_conn import GoogleConnector
+        except ImportError:
+            return None
+        gdir = Path(self.cfg["google_dir"]).expanduser() if self.cfg.get("google_dir") else None
+        conn = GoogleConnector(gdir)
+        if not conn.available():
+            return None
+        try:
+            import googleapiclient  # noqa: F401
+        except ImportError:
+            log.info("Google token found but google-api-python-client is not installed")
+            return None
+        return conn
 
     def _make_pilot_runner(self, pilot_apps: dict[str, list[str]]) -> Any:
         """Autonomous pilot (Windows + UI Automation + local Ollama). Opt out: "pilot_autonomy": false."""
