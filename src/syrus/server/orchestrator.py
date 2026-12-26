@@ -7,7 +7,7 @@ import time
 import uuid
 from typing import Any, Protocol
 
-from ..common.capabilities import CATALOG, validate_args
+from ..common.capabilities import CATALOG, INTERNAL_CAPABILITIES, validate_args
 from .consent import select_grant
 from .db import Database
 from .feedback import render_observations
@@ -19,7 +19,8 @@ from .policy import Decision, PolicyEngine
 from pydantic import ValidationError
 
 MAX_STEPS = 10
-STEP_TIMEOUT_S = {"exec.run": 60.0, "eera.task.submit": 100.0, "eera.mcp.call": 45.0}
+STEP_TIMEOUT_S = {"exec.run": 60.0, "eera.task.submit": 100.0, "eera.mcp.call": 45.0,
+                  "pilot.task": 330.0, "pilot.approved": 330.0, "pilot.approved_strong": 330.0}
 DEFAULT_STEP_TIMEOUT_S = 30.0
 IDEMPOTENT_CAPABILITIES = {
     "system.info", "fs.list", "fs.read", "fs.find", "net.tcp_check", "net.wifi_info", "net.lan_devices",
@@ -724,6 +725,10 @@ class Orchestrator:
                 continue
             ids.add(sid)
             cap = s.capability
+            if cap in INTERNAL_CAPABILITIES:
+                # Approved continuations are created only by the orchestrator after a human yes.
+                errors.append(f"step {sid}: capability '{cap}' cannot be planned")
+                continue
             if (s.device is None) == (s.agent is None):
                 errors.append(f"step {sid}: set exactly one of 'device' or 'agent'")
                 continue
@@ -834,6 +839,16 @@ class Orchestrator:
         task["budget"] = normalize_budget(task.get("budget"))
         task.setdefault("usage", {"steps_started": 0, "dispatch_attempts": 0, "result_bytes": 0})
         self.db.save_task(task)
+        # Pilot continuations can append steps while we run, so repeat until nothing new
+        # appears. Each pass only runs non-terminal steps, and the step budget bounds it.
+        for _pass in range(MAX_STEPS + 1):
+            before = len(task["steps"])
+            stopped = await self._run_steps_once(task)
+            if stopped or len(task["steps"]) == before:
+                return stopped
+        return bool(task.get("cancel_requested")) or self._shutting_down
+
+    async def _run_steps_once(self, task: dict[str, Any]) -> bool:
         by_id = {s["id"]: s for s in task["steps"]}
         for step in self._topological(task["steps"]) or []:
             if self._shutting_down:
@@ -874,8 +889,58 @@ class Orchestrator:
             task["usage"]["steps_started"] += 1
             self.db.save_task(task)
             await self._run_step(task, step)
+            self._continue_pilot(task, step)
             self.db.save_task(task)
         return bool(task.get("cancel_requested")) or self._shutting_down
+
+    def _continue_pilot(self, task: dict[str, Any], step: dict[str, Any]) -> None:
+        """A pilot run that paused on a risky action becomes an approval-gated next step.
+
+        The device classified the action (confirm or strong). The continuation uses the
+        matching capability, so normal policy sends it to a human, a strong one needs a
+        biometric permit, and the device refuses it if the tiers don't match.
+        """
+        if step.get("capability") not in ("pilot.task", "pilot.approved", "pilot.approved_strong"):
+            return
+        out = step.get("result") if step.get("status") == "succeeded" else None
+        if not isinstance(out, dict):
+            return
+        step["pilot_status"] = out.get("status")
+        if out.get("status") in ("refused", "failed"):
+            step.update(status="failed", error=str(out.get("summary") or "the pilot could not do that"))
+            return
+        if out.get("status") != "needs_approval" or not isinstance(out.get("pending"), dict):
+            return
+        pending = out["pending"]
+        tier = pending.get("tier")
+        cap = {"confirm": "pilot.approved", "strong": "pilot.approved_strong"}.get(str(tier))
+        if cap is None:
+            return
+        if len(task["steps"]) >= task["budget"]["max_steps"]:
+            step["error"] = "paused for approval, but the task has no step budget left"
+            return
+        try:
+            args = validate_args(cap, {"request": step["args"]["request"],
+                                       "max_actions": step["args"].get("max_actions", 20),
+                                       "max_seconds": step["args"].get("max_seconds", 180),
+                                       "history": list(out.get("history") or [])[-30:],
+                                       "approved": pending})
+        except ValueError as exc:
+            step["error"] = f"could not continue the pilot task: {exc}"
+            return
+        n = sum(1 for s in task["steps"] if s.get("capability", "").startswith("pilot.approved")) + 1
+        task["steps"].append({
+            **{k: step[k] for k in ("device", "device_id") if k in step},
+            "id": f"{step['id']}a{n}"[:32], "capability": cap, "args": args,
+            "depends_on": [step["id"]], "purpose": str(pending.get("prompt", ""))[:500],
+            "risk": CATALOG[cap].risk, "status": "pending", "policy": None, "approval_id": None,
+            "result": None, "error": None,
+            # Chosen by a model that was reading the screen: never covered by a consent grant.
+            "input_taint": "tool_output",
+        })
+        self.db.audit("orchestrator", "pilot.paused_for_approval",
+                      {"task_id": task["id"], "step": step["id"], "tier": tier,
+                       "label": str(pending.get("label", ""))[:120]})
 
     def _conclude(self, task: dict[str, Any]) -> None:
         if task.get("budget_exceeded"):

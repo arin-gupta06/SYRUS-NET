@@ -92,6 +92,17 @@ class PilotInspectArgs(_Args):
     max_controls: int = Field(default=40, ge=1, le=100)
 
 
+class PilotTaskArgs(_Args):
+    request: str = Field(min_length=2, max_length=500, description="What the owner wants done on screen")
+    max_actions: int = Field(default=20, ge=1, le=40)
+    max_seconds: int = Field(default=180, ge=10, le=300)
+    history: list[str] = Field(default_factory=list, max_length=30)
+
+
+class PilotApprovedArgs(PilotTaskArgs):
+    approved: dict[str, Any] = Field(description="The exact paused action the owner approved")
+
+
 @dataclass(frozen=True)
 class Capability:
     name: str
@@ -124,8 +135,19 @@ CATALOG: dict[str, Capability] = {
         Capability("system.clipboard", "Read current text from the device clipboard", "medium", SystemInfoArgs),
         Capability("web.weather", "Fetch current weather for a city (or auto-detect)", "low", WeatherArgs),
         Capability("web.search", "Look up factual summary for a web query", "low", WebSearchArgs),
+        # Autonomous screen work under a bounded lease. Everyday steps run by themselves;
+        # the device's effect gate pauses anything that sends, deletes, installs or pays.
+        Capability("pilot.task", "Do an everyday task on the device's screen (open apps/sites, click, "
+                   "type, play, search). Risky steps pause for the owner automatically", "low",
+                   PilotTaskArgs),
+        Capability("pilot.approved", "Continue a pilot task with one action the owner approved",
+                   "medium", PilotApprovedArgs),
+        Capability("pilot.approved_strong", "Continue a pilot task with one payment/removal action "
+                   "the owner approved with a biometric permit", "high", PilotApprovedArgs),
     ]
 }
+# Capabilities the planner must never propose itself; only the orchestrator creates them.
+INTERNAL_CAPABILITIES = {"pilot.approved", "pilot.approved_strong"}
 
 
 def validate_args(capability: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -147,5 +169,5 @@ def catalog_for_prompt() -> list[dict[str, Any]]:
             "risk": c.risk,
             "args_schema": c.args_model.model_json_schema().get("properties", {}),
         }
-        for c in CATALOG.values()
+        for c in CATALOG.values() if c.name not in INTERNAL_CAPABILITIES
     ]

@@ -59,7 +59,11 @@ class HostAdapter:
         pilot_windows: list[str] | None = None,
         pilot_driver: Any = None,
         idle_ms_fn: Callable[[], int] | None = None,
+        pilot_runner: Callable[..., dict[str, Any]] | None = None,
     ):
+        # pilot_runner(request, max_actions, max_seconds, history, approved) -> outcome dict.
+        # It runs the effect-gated look -> act loop on this device (see pilot_loop.py).
+        self.pilot_runner = pilot_runner
         self.roots = [Path(r).expanduser().resolve() for r in roots]
         self.commands = commands
         self.pilot_apps = pilot_apps or {}
@@ -99,6 +103,10 @@ class HostAdapter:
                     {"name": "pilot.ui.click", "meta": {"windows": self.pilot_windows[:8]}},
                     {"name": "pilot.ui.type", "meta": {"windows": self.pilot_windows[:8]}},
                 ]
+        if self.pilot_runner is not None:
+            caps += [{"name": "pilot.task", "meta": {"autonomous": "everyday steps only"}},
+                     {"name": "pilot.approved", "meta": {}},
+                     {"name": "pilot.approved_strong", "meta": {}}]
         return caps
 
     def offered(self) -> set[str]:
@@ -129,8 +137,24 @@ class HostAdapter:
             "pilot.app.launch": self._pilot_launch,
             "pilot.ui.click": self._pilot_click,
             "pilot.ui.type": self._pilot_type,
+            "pilot.task": self._pilot_task,
+            "pilot.approved": lambda **a: self._pilot_task(**a, _tier="confirm"),
+            "pilot.approved_strong": lambda **a: self._pilot_task(**a, _tier="strong"),
         }[capability]
         return handler(**args)
+
+    def _pilot_task(self, request: str, max_actions: int, max_seconds: int,
+                    history: list[str], approved: dict[str, Any] | None = None,
+                    _tier: str | None = None) -> dict[str, Any]:
+        if self.pilot_runner is None:
+            raise HostError("no pilot runner configured on this device")
+        if approved is not None:
+            # The control plane can only continue with an action whose tier matches the
+            # approval it obtained: a voice yes never unlocks a payment-tier action.
+            if _tier is None or approved.get("tier") != _tier:
+                raise HostError("approved action does not match the approval tier")
+        return self.pilot_runner(request=request, max_actions=max_actions, max_seconds=max_seconds,
+                                 history=history, approved=approved)
 
     # --------------------------------------------------------------- helpers
     def _resolve(self, raw: str) -> Path:

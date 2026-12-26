@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import json
 import logging
 import os
@@ -134,12 +135,14 @@ class Agent:
         pilot_apps = self.cfg.get("pilot_apps") or {}
         pilot_windows = self.cfg.get("pilot_windows") or []
         pilot_driver = WindowsPilotDriver() if (sys.platform == "win32" and pilot_windows) else None
+        self.pilot_stop = threading.Event()
         self.host = HostAdapter(
             self.cfg.get("roots", []),
             self.cfg.get("commands", {}),
             pilot_apps=pilot_apps,
             pilot_windows=pilot_windows,
             pilot_driver=pilot_driver,
+            pilot_runner=self._make_pilot_runner(pilot_apps),
         )
         agent_root = self.dir.resolve()
         for r in self.host.roots:
@@ -152,6 +155,32 @@ class Agent:
         self._running: set[str] = set()
         self._session_ready = False
         self._stop = asyncio.Event()
+
+    def _make_pilot_runner(self, pilot_apps: dict[str, list[str]]) -> Any:
+        """Autonomous pilot (Windows + UI Automation + local Ollama). Opt out: "pilot_autonomy": false."""
+        if sys.platform != "win32" or self.cfg.get("pilot_autonomy", True) is False:
+            return None
+        try:
+            import uiautomation  # noqa: F401
+        except ImportError:
+            log.info("pilot.task unavailable: install 'uiautomation' to enable autonomous pilot")
+            return None
+        from .desktop_win import StopWatch, WindowsDesktop
+        from .pilot_brain import OllamaPilotBrain
+        from .pilot_loop import Lease, PilotLoop
+
+        brain = OllamaPilotBrain(self.cfg.get("pilot_ollama_url", "http://127.0.0.1:11434"),
+                                 self.cfg.get("pilot_model", "qwen3:8b"))
+
+        def run(request: str, max_actions: int, max_seconds: int, history: list[str],
+                approved: dict[str, Any] | None) -> dict[str, Any]:
+            self.pilot_stop.clear()
+            stop = StopWatch(external=self.pilot_stop)
+            desktop = WindowsDesktop(extra_apps=pilot_apps, stop=stop)
+            loop = PilotLoop(desktop, brain, stop=stop)
+            return loop.run(Lease(request, max_actions, max_seconds), history, approved).as_dict()
+
+        return run
 
     def stop(self) -> None:
         self._stop.set()
@@ -257,6 +286,7 @@ class Agent:
                 elif m.get("type") == "cancel":
                     t = job_tasks.get(str(m.get("job_id")))
                     if t is not None and not t.done():
+                        self.pilot_stop.set()   # a running pilot loop is in a thread: stop it too
                         t.cancel()
                 elif m.get("type") == "bye":
                     log.warning("control plane ended session: %s", m.get("reason"))

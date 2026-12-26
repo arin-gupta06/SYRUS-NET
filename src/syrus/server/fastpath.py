@@ -34,18 +34,48 @@ _FIND_RE = re.compile(
 )
 
 
-def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | None:
-    text = (intent or "").strip()
-    if not text or len(text) > 160 or _COMPLEX_RE.search(text):
-        return None
+# "Pilot: ..." always means screen work. Otherwise an imperative screen request:
+# "open youtube and play lofi", "play X on spotify", "type hello in notepad", "go to github.com".
+_PILOT_PREFIX = re.compile(r"^\s*(?:hey\s+syrus[,\s]+)?pilot(?:\s+mode)?\s*[:,]?\s+(.+)$", re.IGNORECASE)
+_SCREEN_TASK_RE = re.compile(
+    r"^\s*(?:please\s+|can you\s+|could you\s+)?"
+    r"(?:open|launch|start|play|click|type|write|go to|navigate to|scroll|"
+    r"search\s+(?:on\s+)?(?:youtube|google|amazon|spotify|github|wikipedia)\b)\b",
+    re.IGNORECASE)
+_MEDIA_ONLY_RE = re.compile(r"^\s*(?:play|pause|resume)\s+(?:the\s+)?(?:music|media|song|track)\s*$", re.I)
 
+
+def _pick_target(text: str, registry: dict[str, Any]) -> dict[str, Any] | None:
     devices = [d for d in registry.get("devices", []) if d.get("online", True)]
-    if not devices:
-        return None
-
     low = text.lower()
     named = [d for d in devices if d.get("name", "").lower() in low]
-    target = named[0] if len(named) == 1 else (devices[0] if len(devices) == 1 else None)
+    return named[0] if len(named) == 1 else (devices[0] if len(devices) == 1 else None)
+
+
+def _pilot_plan(text: str, registry: dict[str, Any]) -> dict[str, Any] | None:
+    m = _PILOT_PREFIX.match(text)
+    request = m.group(1).strip() if m else text
+    if not m and (not _SCREEN_TASK_RE.match(text) or _MEDIA_ONLY_RE.match(text)):
+        return None
+    target = _pick_target(text, registry)
+    if target is None or "pilot.task" not in {c.get("name") for c in target.get("capabilities", [])}:
+        return None
+    return {"clarification": None, "needs_followup": False, "steps": [{
+        "id": "s1", "device": target["name"], "agent": None, "capability": "pilot.task",
+        "args": {"request": request[:500]}, "depends_on": [], "purpose": "do it on screen"}]}
+
+
+def match_fastpath(intent: str, registry: dict[str, Any]) -> dict[str, Any] | None:
+    text = (intent or "").strip()
+    if not text or len(text) > 500:
+        return None
+    pilot = _pilot_plan(text, registry)
+    if pilot is not None:
+        return pilot
+    if len(text) > 160 or _COMPLEX_RE.search(text):
+        return None
+
+    target = _pick_target(text, registry)
     if target is None:
         return None
 

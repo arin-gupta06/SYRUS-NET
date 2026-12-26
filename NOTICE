@@ -1,0 +1,14 @@
+SYRUS-NET
+Copyright (c) 2026 arin-gupta06. Licensed under the MIT License (see LICENSE).
+
+Third-party ideas and adapted designs
+-------------------------------------
+
+OpenUltron (https://github.com/codeWithNitish01/OpenUltron), Apache License 2.0.
+  The pilot command language, the observe -> act loop shape, the "check `done` against
+  the screen" rule, the Esc-twice / mouse-move stop switches and the risky-word / risky-key
+  categories in src/syrus/agent/pilot_loop.py, src/syrus/agent/desktop_win.py and
+  src/syrus/common/effects.py are adapted from OpenUltron's server/pilot_mode.py and
+  server/desktop_control.py. The SYRUS code is an independent implementation; no
+  OpenUltron source files are included. OpenUltron credits Freefall
+  (https://github.com/walidboulanouar/freefall, MIT) for the pilot idea.

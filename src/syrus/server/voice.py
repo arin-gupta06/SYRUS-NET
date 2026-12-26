@@ -61,6 +61,13 @@ def format_approval_prompt(approval: dict[str, Any]) -> str:
         detail = "lock your workstation"
     elif cap == "system.clipboard":
         detail = "read your clipboard"
+    elif cap in ("pilot.approved", "pilot.approved_strong"):
+        pending = args.get("approved") or {}
+        prompt = str(pending.get("prompt") or f"do: {pending.get('label', 'a pilot action')}")
+        extra = " This one also needs your fingerprint." if cap == "pilot.approved_strong" else ""
+        return f"{prompt}{extra} Say allow or deny."
+    elif cap == "pilot.task":
+        detail = f"do this on screen: {str(args.get('request', ''))[:120]}"
     elif cap == "eera.task.submit":
         detail = f"submit objective '{str(args.get('objective', ''))[:80]}' to Eera"
     else:
