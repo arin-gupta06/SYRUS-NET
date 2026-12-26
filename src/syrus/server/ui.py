@@ -675,49 +675,122 @@ document.addEventListener('click',async e=>{
     ctx.fillStyle=amb;
     ctx.beginPath();ctx.arc(cx,cy,baseR*2.0,0,Math.PI*2);ctx.fill();
 
-    // Soft glass shell
+    // Organic undulating orb path (distorts dynamically when speaking)
+    function orbPath(radius, phase, distort){
+      const steps=120;
+      ctx.beginPath();
+      for(let i=0;i<=steps;i++){
+        const a=(i/steps)*Math.PI*2;
+        const w1=Math.sin(a*3+t*2.1*speed+phase);
+        const w2=Math.cos(a*5-t*2.9*speed+phase*1.7);
+        const w3=Math.sin(a*7+t*3.7*speed);
+        const r=radius+(w1*0.48+w2*0.34+w3*0.18)*distort;
+        const px=cx+Math.cos(a)*r, py=cy+Math.sin(a)*r;
+        if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);
+      }
+      ctx.closePath();
+    }
+
+    const distort=isSpeaking?(8+speakLevel*18):coreMode==='listening'?(5+Math.sin(t*5)*3):coreMode==='thinking'?6.5:2.2;
+
+    // Back half of sleek tilted orbital ring
     ctx.save();
-    ctx.beginPath();ctx.arc(cx,cy,baseR,0,Math.PI*2);
-    const shell=ctx.createRadialGradient(cx-baseR*0.28,cy-baseR*0.32,baseR*0.05,cx,cy,baseR);
-    shell.addColorStop(0,'rgba(255,255,255,0.16)');
+    ctx.translate(cx,cy);
+    ctx.rotate(-0.22+Math.sin(t*0.5)*0.05);
+    ctx.beginPath();
+    ctx.ellipse(0,0,baseR*1.58,baseR*0.44,0,Math.PI,Math.PI*2);
+    ctx.strokeStyle=c1;
+    ctx.globalAlpha=isSpeaking?0.48:0.24;
+    ctx.lineWidth=1.4;
+    ctx.stroke();
+    ctx.restore();
+
+    // Subtle radial audio-reactive frequency ring
+    ctx.save();
+    const fSteps=72;
+    ctx.beginPath();
+    for(let i=0;i<=fSteps;i++){
+      const a=(i/fSteps)*Math.PI*2;
+      const env=isSpeaking?(Math.abs(Math.sin(a*6+t*9))*speakLevel*14+Math.abs(Math.cos(a*4-t*6))*speakLevel*8):(coreMode==='listening'?Math.abs(Math.sin(a*5+t*6))*6:Math.sin(a*4+t*1.5)*2);
+      const r=baseR*1.26+env;
+      const px=cx+Math.cos(a)*r, py=cy+Math.sin(a)*r;
+      if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);
+    }
+    ctx.closePath();
+    ctx.strokeStyle=c3;
+    ctx.globalAlpha=isSpeaking?0.52:coreMode==='listening'?0.34:0.16;
+    ctx.lineWidth=1.1;
+    ctx.stroke();
+    ctx.restore();
+
+    // Soft glass organic shell (clips the fluid lobes)
+    ctx.save();
+    orbPath(baseR,0,distort);
+    const shell=ctx.createRadialGradient(cx-baseR*0.26,cy-baseR*0.3,baseR*0.05,cx,cy,baseR*1.15);
+    shell.addColorStop(0,'rgba(255,255,255,0.2)');
     shell.addColorStop(0.65,'rgba(255,255,255,0.03)');
-    shell.addColorStop(1,'rgba(255,255,255,0.09)');
+    shell.addColorStop(1,'rgba(255,255,255,0.11)');
     ctx.fillStyle=shell;ctx.fill();
     ctx.clip();
 
-    // Additive fluid lobes inside the sphere
+    // Additive fluid lobes inside the morphing orb
     ctx.globalCompositeOperation='lighter';
     const lobes=[
-      {r:baseR*0.86,ang:t*0.9*speed,off:baseR*0.26,col:c1},
-      {r:baseR*0.8,ang:-t*0.75*speed+2.1,off:baseR*0.3,col:c2},
-      {r:baseR*0.64,ang:t*1.15*speed+4.2,off:baseR*0.18*(1+speakLevel*0.6),col:c3},
+      {r:baseR*0.92,ang:t*0.9*speed,off:baseR*0.28,col:c1},
+      {r:baseR*0.84,ang:-t*0.75*speed+2.1,off:baseR*0.32,col:c2},
+      {r:baseR*0.68,ang:t*1.2*speed+4.2,off:baseR*0.2*(1+speakLevel*0.7),col:c3},
     ];
     for(const l of lobes){
       const lx=cx+Math.cos(l.ang)*l.off, ly=cy+Math.sin(l.ang*1.2)*l.off;
       const g=ctx.createRadialGradient(lx,ly,2,lx,ly,l.r);
       g.addColorStop(0,l.col);
-      g.addColorStop(0.55,l.col.replace(/[\d.]+\)$/,'0.18)'));
+      g.addColorStop(0.55,l.col.replace(/[\d.]+\)$/,'0.2)'));
       g.addColorStop(1,'rgba(0,0,0,0)');
       ctx.fillStyle=g;
       ctx.beginPath();ctx.arc(lx,ly,l.r,0,Math.PI*2);ctx.fill();
     }
     ctx.restore();
 
-    // Crisp soft edge rim highlight
+    // Crisp undulating rim highlight
     ctx.save();
-    ctx.strokeStyle='rgba(255,255,255,0.14)';
-    ctx.lineWidth=1;
-    ctx.beginPath();ctx.arc(cx,cy,baseR,0,Math.PI*2);ctx.stroke();
+    orbPath(baseR,0,distort);
+    ctx.strokeStyle=c3;
+    ctx.globalAlpha=isSpeaking?0.55:0.24;
+    ctx.lineWidth=1.2;
+    ctx.stroke();
     ctx.restore();
 
-    // Subtle expanding voice ripple when speaking
+    // Front half of sleek tilted orbital ring (wraps in front of orb)
+    ctx.save();
+    ctx.translate(cx,cy);
+    ctx.rotate(-0.22+Math.sin(t*0.5)*0.05);
+    ctx.beginPath();
+    ctx.ellipse(0,0,baseR*1.58,baseR*0.44,0,0,Math.PI);
+    ctx.strokeStyle=c3;
+    ctx.globalAlpha=isSpeaking?0.78:0.42;
+    ctx.lineWidth=isSpeaking?2.0:1.5;
+    ctx.shadowColor=c1;
+    ctx.shadowBlur=isSpeaking?16:8;
+    ctx.stroke();
+    // Orbiting light bead
+    const ba=t*0.85*speed;
+    const bx=Math.cos(ba)*baseR*1.58, by=Math.sin(ba)*baseR*0.44;
+    if(Math.sin(ba)>=0){
+      ctx.fillStyle='#ffffff';
+      ctx.shadowBlur=14;
+      ctx.beginPath();ctx.arc(bx,by,isSpeaking?3.4:2.5,0,Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+
+    // Expanding voice ripple when speaking
     if(isSpeaking||coreMode==='listening'){
       const rp=((t*0.9)%1);
       ctx.save();
+      orbPath(baseR+rp*52,rp*2,distort*0.55);
       ctx.strokeStyle=c3;
-      ctx.globalAlpha=(1-rp)*(isSpeaking?0.32:0.2);
-      ctx.lineWidth=1.2;
-      ctx.beginPath();ctx.arc(cx,cy,baseR+rp*44,0,Math.PI*2);ctx.stroke();
+      ctx.globalAlpha=(1-rp)*(isSpeaking?0.34:0.2);
+      ctx.lineWidth=1.1;
+      ctx.stroke();
       ctx.restore();
     }
 
