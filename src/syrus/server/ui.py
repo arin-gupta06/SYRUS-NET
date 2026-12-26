@@ -55,23 +55,30 @@ PAGE = r"""<!doctype html>
 <style>
 :root{
   color-scheme:dark;
-  --bg:#09090b;
-  --surface:#101013;
-  --surface-2:#16161a;
-  --line:rgba(255,255,255,0.07);
-  --line-strong:rgba(255,255,255,0.14);
+  --bg:#040407;
+  --surface:#0c0c11;
+  --surface-2:#13131a;
+  --line:rgba(255,255,255,0.08);
+  --line-strong:rgba(255,255,255,0.16);
   --text:#f4f4f5;
   --sub:#a1a1aa;
   --muted:#71717a;
-  --accent:#e4e4e7;
+  --accent:#ff4d42;
+  --accent-soft:rgba(255,77,66,0.22);
+  --accent-glow:rgba(255,69,58,0.14);
   --ok:#34d399;
   --warn:#f59e0b;
   --bad:#f43f5e;
   --violet:#a78bfa;
   --cyan:#7dd3fc;
 }
+body.theme-cyan{
+  --accent:#38bdf8;
+  --accent-soft:rgba(56,189,248,0.22);
+  --accent-glow:rgba(56,189,248,0.14);
+}
 *{box-sizing:border-box}
-html,body{height:100%;margin:0;background:radial-gradient(ellipse 65% 55% at 50% 42%,#141620 0%,#09090b 65%,#070709 100%);color:var(--text);font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Inter",system-ui,sans-serif;overflow-x:hidden;-webkit-font-smoothing:antialiased}
+html,body{height:100%;margin:0;background:radial-gradient(ellipse 62% 56% at 50% 44%,var(--accent-glow) 0%,#08060a 48%,#030305 100%);color:var(--text);font:13.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Inter",system-ui,sans-serif;overflow-x:hidden;-webkit-font-smoothing:antialiased;transition:background .35s ease}
 .hidden{display:none!important}
 
 /* Login */
@@ -216,6 +223,7 @@ th{color:var(--muted);font-weight:500;font-size:11px}
       <span id="fabricLabel">LOCAL FABRIC</span>
       <span class="bars" aria-hidden="true"><i style="height:5px"></i><i style="height:8px"></i><i style="height:10px"></i><i style="height:13px"></i></span>
       <span class="top-divider"></span>
+      <button id="themeBtn" class="small" title="Toggle Ultron Crimson / Stark Cyan">Crimson</button>
       <button id="openOps" class="small">Console</button>
       <button id="emergencyStop" class="danger small">Stop</button>
       <button id="logout" class="small">Sign out</button>
@@ -640,172 +648,172 @@ document.addEventListener('click',async e=>{
   }catch(err){alert(err.message)}
 });
 
-// ---------------- Soft Volumetric Fluid Orb + Minimal Waveform ----------------
+// ---------------- 3D Neural Synapse Sphere (Ultron Core) + Speech Waveform ----------------
 (function initCore(){
   const c=$('coreCanvas'), ctx=c.getContext('2d');
   const wc=$('waveCanvas'), wctx=wc.getContext('2d');
   const dpr=Math.min(2,window.devicePixelRatio||1);
-  const CW=440, CH=360, WW=56, WH=24;
+  const CW=480, CH=390, WW=56, WH=24;
   c.width=CW*dpr; c.height=CH*dpr; ctx.scale(dpr,dpr);
+  c.style.maxWidth=CW+'px'; c.style.height=CH+'px';
   wc.width=WW*dpr; wc.height=WH*dpr; wctx.scale(dpr,dpr);
-  let t=0;
 
-  function palette(){
-    if(coreMode==='attention') return ['rgba(251,191,36,0.65)','rgba(245,158,11,0.45)','rgba(254,243,199,0.55)','rgba(251,191,36,0.16)'];
-    if(coreMode==='listening') return ['rgba(45,212,191,0.65)','rgba(56,189,248,0.55)','rgba(204,251,241,0.6)','rgba(45,212,191,0.18)'];
-    if(coreMode==='thinking')  return ['rgba(129,140,248,0.72)','rgba(56,189,248,0.62)','rgba(224,231,255,0.65)','rgba(129,140,248,0.2)'];
-    return ['rgba(96,165,250,0.52)','rgba(167,139,250,0.34)','rgba(224,242,254,0.58)','rgba(96,165,250,0.14)'];
+  let theme='crimson';
+  const tb=$('themeBtn');
+  if(tb){tb.onclick=()=>{theme=theme==='crimson'?'cyan':'crimson';document.body.classList.toggle('theme-cyan',theme==='cyan');tb.textContent=theme==='crimson'?'Crimson':'Cyan';};}
+
+  // Fibonacci sphere of 185 neurons + nearest-neighbor synapse edges
+  const N=185, neurons=[], edges=[];
+  const golden=Math.PI*(3-Math.sqrt(5));
+  for(let i=0;i<N;i++){
+    const y=1-(i/(N-1))*2;
+    const r=Math.sqrt(Math.max(0,1-y*y));
+    const th=golden*i;
+    neurons.push({x:Math.cos(th)*r,y,z:Math.sin(th)*r,phase:i*0.47});
+  }
+  for(let i=0;i<N;i++){
+    for(let j=i+1;j<N;j++){
+      const dx=neurons[i].x-neurons[j].x, dy=neurons[i].y-neurons[j].y, dz=neurons[i].z-neurons[j].z;
+      const d2=dx*dx+dy*dy+dz*dz;
+      if(d2<0.105) edges.push([i,j]);
+    }
+  }
+
+  let t=0;
+  function colors(){
+    if(coreMode==='attention') return {rgb:'251,191,36',hot:'254,243,199',hex:'#fbbf24'};
+    if(coreMode==='listening') return {rgb:'45,212,191',hot:'204,251,241',hex:'#2dd4bf'};
+    if(theme==='cyan') return {rgb:'56,189,248',hot:'224,242,254',hex:'#38bdf8'};
+    return {rgb:'255,68,51',hot:'255,218,196',hex:'#ff4433'};
   }
 
   function frame(){
-    t+=0.014;
-    if(isSpeaking){speakLevel=Math.max(0.32,speakLevel*0.86+(Math.sin(t*16)*0.32+0.5)*0.24)}
+    t+=0.015;
+    if(isSpeaking){speakLevel=Math.max(0.32,speakLevel*0.86+(Math.sin(t*17)*0.35+0.48)*0.24)}
     else{speakLevel*=0.86}
 
     const cx=CW/2, cy=CH/2;
     ctx.clearRect(0,0,CW,CH);
-    const [c1,c2,c3,glow]=palette();
-    const speed=coreMode==='thinking'?2.1:isSpeaking?1.65:coreMode==='listening'?1.35:0.55;
-    const baseR=92*(isSpeaking?1+speakLevel*0.13:coreMode==='listening'?1+Math.sin(t*5)*0.04:1+Math.sin(t*1.6)*0.025);
+    const col=colors();
+    const speed=coreMode==='thinking'?2.3:isSpeaking?1.85:coreMode==='listening'?1.4:0.55;
+    const baseR=104*(isSpeaking?1+speakLevel*0.1:coreMode==='listening'?1+Math.sin(t*5)*0.03:1+Math.sin(t*1.6)*0.016);
+    const distort=isSpeaking?(0.09+speakLevel*0.18):coreMode==='listening'?0.06:coreMode==='thinking'?0.075:0.028;
 
-    // Outer ambient bloom
-    const amb=ctx.createRadialGradient(cx,cy,baseR*0.2,cx,cy,baseR*2.0);
-    amb.addColorStop(0,glow);
+    // Deep atmospheric aura
+    const amb=ctx.createRadialGradient(cx,cy,8,cx,cy,baseR*1.95);
+    amb.addColorStop(0,`rgba(${col.rgb},${isSpeaking?0.36:0.2})`);
+    amb.addColorStop(0.45,`rgba(${col.rgb},${isSpeaking?0.1:0.05})`);
     amb.addColorStop(1,'rgba(0,0,0,0)');
-    ctx.fillStyle=amb;
-    ctx.beginPath();ctx.arc(cx,cy,baseR*2.0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle=amb;ctx.beginPath();ctx.arc(cx,cy,baseR*1.95,0,Math.PI*2);ctx.fill();
 
-    // Organic undulating orb path (distorts dynamically when speaking)
-    function orbPath(radius, phase, distort){
-      const steps=120;
+    // Precision outer iris rings (dashed arcs + ticks)
+    ctx.save();
+    ctx.translate(cx,cy);
+    ctx.rotate(t*0.18*speed);
+    ctx.strokeStyle=`rgba(${col.rgb},${isSpeaking?0.42:0.22})`;
+    ctx.lineWidth=0.9;
+    ctx.setLineDash([18,9,4,9]);
+    ctx.beginPath();ctx.arc(0,0,baseR*1.46,0,Math.PI*2);ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.rotate(-t*0.42*speed);
+    for(let k=0;k<48;k++){
+      const a=(k/48)*Math.PI*2;
+      const len=k%6===0?9:4;
+      const r0=baseR*1.32;
       ctx.beginPath();
-      for(let i=0;i<=steps;i++){
-        const a=(i/steps)*Math.PI*2;
-        const w1=Math.sin(a*3+t*2.1*speed+phase);
-        const w2=Math.cos(a*5-t*2.9*speed+phase*1.7);
-        const w3=Math.sin(a*7+t*3.7*speed);
-        const r=radius+(w1*0.48+w2*0.34+w3*0.18)*distort;
-        const px=cx+Math.cos(a)*r, py=cy+Math.sin(a)*r;
-        if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);
-      }
-      ctx.closePath();
-    }
-
-    const distort=isSpeaking?(8+speakLevel*18):coreMode==='listening'?(5+Math.sin(t*5)*3):coreMode==='thinking'?6.5:2.2;
-
-    // Back half of sleek tilted orbital ring
-    ctx.save();
-    ctx.translate(cx,cy);
-    ctx.rotate(-0.22+Math.sin(t*0.5)*0.05);
-    ctx.beginPath();
-    ctx.ellipse(0,0,baseR*1.58,baseR*0.44,0,Math.PI,Math.PI*2);
-    ctx.strokeStyle=c1;
-    ctx.globalAlpha=isSpeaking?0.48:0.24;
-    ctx.lineWidth=1.4;
-    ctx.stroke();
-    ctx.restore();
-
-    // Subtle radial audio-reactive frequency ring
-    ctx.save();
-    const fSteps=72;
-    ctx.beginPath();
-    for(let i=0;i<=fSteps;i++){
-      const a=(i/fSteps)*Math.PI*2;
-      const env=isSpeaking?(Math.abs(Math.sin(a*6+t*9))*speakLevel*14+Math.abs(Math.cos(a*4-t*6))*speakLevel*8):(coreMode==='listening'?Math.abs(Math.sin(a*5+t*6))*6:Math.sin(a*4+t*1.5)*2);
-      const r=baseR*1.26+env;
-      const px=cx+Math.cos(a)*r, py=cy+Math.sin(a)*r;
-      if(i===0)ctx.moveTo(px,py); else ctx.lineTo(px,py);
-    }
-    ctx.closePath();
-    ctx.strokeStyle=c3;
-    ctx.globalAlpha=isSpeaking?0.52:coreMode==='listening'?0.34:0.16;
-    ctx.lineWidth=1.1;
-    ctx.stroke();
-    ctx.restore();
-
-    // Soft glass organic shell (clips the fluid lobes)
-    ctx.save();
-    orbPath(baseR,0,distort);
-    const shell=ctx.createRadialGradient(cx-baseR*0.26,cy-baseR*0.3,baseR*0.05,cx,cy,baseR*1.15);
-    shell.addColorStop(0,'rgba(255,255,255,0.2)');
-    shell.addColorStop(0.65,'rgba(255,255,255,0.03)');
-    shell.addColorStop(1,'rgba(255,255,255,0.11)');
-    ctx.fillStyle=shell;ctx.fill();
-    ctx.clip();
-
-    // Additive fluid lobes inside the morphing orb
-    ctx.globalCompositeOperation='lighter';
-    const lobes=[
-      {r:baseR*0.92,ang:t*0.9*speed,off:baseR*0.28,col:c1},
-      {r:baseR*0.84,ang:-t*0.75*speed+2.1,off:baseR*0.32,col:c2},
-      {r:baseR*0.68,ang:t*1.2*speed+4.2,off:baseR*0.2*(1+speakLevel*0.7),col:c3},
-    ];
-    for(const l of lobes){
-      const lx=cx+Math.cos(l.ang)*l.off, ly=cy+Math.sin(l.ang*1.2)*l.off;
-      const g=ctx.createRadialGradient(lx,ly,2,lx,ly,l.r);
-      g.addColorStop(0,l.col);
-      g.addColorStop(0.55,l.col.replace(/[\d.]+\)$/,'0.2)'));
-      g.addColorStop(1,'rgba(0,0,0,0)');
-      ctx.fillStyle=g;
-      ctx.beginPath();ctx.arc(lx,ly,l.r,0,Math.PI*2);ctx.fill();
-    }
-    ctx.restore();
-
-    // Crisp undulating rim highlight
-    ctx.save();
-    orbPath(baseR,0,distort);
-    ctx.strokeStyle=c3;
-    ctx.globalAlpha=isSpeaking?0.55:0.24;
-    ctx.lineWidth=1.2;
-    ctx.stroke();
-    ctx.restore();
-
-    // Front half of sleek tilted orbital ring (wraps in front of orb)
-    ctx.save();
-    ctx.translate(cx,cy);
-    ctx.rotate(-0.22+Math.sin(t*0.5)*0.05);
-    ctx.beginPath();
-    ctx.ellipse(0,0,baseR*1.58,baseR*0.44,0,0,Math.PI);
-    ctx.strokeStyle=c3;
-    ctx.globalAlpha=isSpeaking?0.78:0.42;
-    ctx.lineWidth=isSpeaking?2.0:1.5;
-    ctx.shadowColor=c1;
-    ctx.shadowBlur=isSpeaking?16:8;
-    ctx.stroke();
-    // Orbiting light bead
-    const ba=t*0.85*speed;
-    const bx=Math.cos(ba)*baseR*1.58, by=Math.sin(ba)*baseR*0.44;
-    if(Math.sin(ba)>=0){
-      ctx.fillStyle='#ffffff';
-      ctx.shadowBlur=14;
-      ctx.beginPath();ctx.arc(bx,by,isSpeaking?3.4:2.5,0,Math.PI*2);ctx.fill();
-    }
-    ctx.restore();
-
-    // Expanding voice ripple when speaking
-    if(isSpeaking||coreMode==='listening'){
-      const rp=((t*0.9)%1);
-      ctx.save();
-      orbPath(baseR+rp*52,rp*2,distort*0.55);
-      ctx.strokeStyle=c3;
-      ctx.globalAlpha=(1-rp)*(isSpeaking?0.34:0.2);
-      ctx.lineWidth=1.1;
+      ctx.moveTo(Math.cos(a)*r0,Math.sin(a)*r0);
+      ctx.lineTo(Math.cos(a)*(r0+len),Math.sin(a)*(r0+len));
+      ctx.strokeStyle=`rgba(${col.hot},${k%6===0?(isSpeaking?0.55:0.3):(isSpeaking?0.24:0.12)})`;
+      ctx.lineWidth=k%6===0?1.1:0.7;
       ctx.stroke();
+    }
+    ctx.restore();
+
+    // Tilted 3D halo ring — back half
+    ctx.save();
+    ctx.translate(cx,cy);ctx.rotate(-0.24+Math.sin(t*0.45)*0.04);
+    ctx.beginPath();ctx.ellipse(0,0,baseR*1.66,baseR*0.42,0,Math.PI,Math.PI*2);
+    ctx.strokeStyle=`rgba(${col.rgb},${isSpeaking?0.45:0.22})`;ctx.lineWidth=1.1;ctx.stroke();
+    ctx.restore();
+
+    // Project 3D neurons with live organic distortion
+    const ax=0.35+t*0.22*speed, ay=t*0.48*speed;
+    const c1=Math.cos(ax),s1=Math.sin(ax),c2=Math.cos(ay),s2=Math.sin(ay);
+    const proj=neurons.map(n=>{
+      const w=Math.sin(n.x*4+t*2.8*speed)*Math.cos(n.y*4-t*2.2*speed)+Math.sin(n.z*5+t*3.6*speed+n.phase)*0.5;
+      const rr=baseR*(1+w*distort);
+      let x=n.x*rr, y=n.y*rr, z=n.z*rr;
+      let y1=y*c1-z*s1, z1=y*s1+z*c1;
+      let x2=x*c2+z1*s2, z2=-x*s2+z1*c2;
+      const sc=360/(360+z2);
+      return {x:cx+x2*sc,y:cy+y1*sc,z:z2,depth:1-Math.min(1,Math.max(0,(z2+baseR)/(baseR*2)))};
+    });
+
+    // Molten plasma heart
+    const heartR=(26+speakLevel*14)*(1+Math.sin(t*5)*0.06);
+    const heart=ctx.createRadialGradient(cx,cy,1,cx,cy,heartR*2.2);
+    heart.addColorStop(0,`rgba(255,255,255,${isSpeaking?0.95:0.75})`);
+    heart.addColorStop(0.28,`rgba(${col.hot},${isSpeaking?0.85:0.55})`);
+    heart.addColorStop(0.55,`rgba(${col.rgb},${isSpeaking?0.48:0.25})`);
+    heart.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=heart;ctx.beginPath();ctx.arc(cx,cy,heartR*2.2,0,Math.PI*2);ctx.fill();
+
+    // Additive razor-thin synapse filaments
+    ctx.save();
+    ctx.globalCompositeOperation='lighter';
+    ctx.lineWidth=0.72;
+    for(let k=0;k<edges.length;k++){
+      const [i,j]=edges[k];
+      const a=proj[i],b=proj[j];
+      const d=(a.depth+b.depth)*0.5;
+      const spark=Math.sin(t*6.5+k*0.91)>0.94?(isSpeaking?0.55:0.3):0;
+      ctx.strokeStyle=spark>0?`rgba(${col.hot},${Math.min(0.95,d*0.5+spark)})`:`rgba(${col.rgb},${0.06+d*(isSpeaking?0.42:0.26)})`;
+      ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();
+    }
+
+    // Glowing neuron nodes
+    for(const p of proj){
+      const r=0.8+p.depth*(isSpeaking?1.9:1.35);
+      ctx.fillStyle=p.depth>0.68?`rgba(${col.hot},${0.45+p.depth*0.5})`:`rgba(${col.rgb},${0.2+p.depth*0.55})`;
+      ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+
+    // Tilted 3D halo ring — front half + glowing bead
+    ctx.save();
+    ctx.translate(cx,cy);ctx.rotate(-0.24+Math.sin(t*0.45)*0.04);
+    ctx.beginPath();ctx.ellipse(0,0,baseR*1.66,baseR*0.42,0,0,Math.PI);
+    ctx.strokeStyle=`rgba(${col.hot},${isSpeaking?0.78:0.4})`;
+    ctx.lineWidth=isSpeaking?1.6:1.2;
+    ctx.shadowColor=col.hex;ctx.shadowBlur=isSpeaking?14:7;
+    ctx.stroke();
+    const ba=t*0.9*speed;
+    if(Math.sin(ba)>=0){
+      ctx.fillStyle='#ffffff';ctx.shadowBlur=14;
+      ctx.beginPath();ctx.arc(Math.cos(ba)*baseR*1.66,Math.sin(ba)*baseR*0.42,isSpeaking?3.2:2.2,0,Math.PI*2);ctx.fill();
+    }
+    ctx.restore();
+
+    // Expanding shockwave pulse when speaking / listening
+    if(isSpeaking||coreMode==='listening'){
+      const rp=(t*0.95)%1;
+      ctx.save();
+      ctx.strokeStyle=`rgba(${col.rgb},${(1-rp)*(isSpeaking?0.4:0.22)})`;
+      ctx.lineWidth=1.1;
+      ctx.beginPath();ctx.arc(cx,cy,baseR*1.05+rp*64,0,Math.PI*2);ctx.stroke();
       ctx.restore();
     }
 
     // Minimal mirrored pill waveform
     wctx.clearRect(0,0,WW,WH);
-    const n=7, mid=WH/2;
-    for(let i=0;i<n;i++){
-      const env=1-Math.abs(i-(n-1)/2)/((n-1)/2)*0.45;
+    const bn=7, mid=WH/2;
+    for(let i=0;i<bn;i++){
+      const env=1-Math.abs(i-(bn-1)/2)/((bn-1)/2)*0.45;
       const amp=isSpeaking?(0.28+0.72*Math.abs(Math.sin(t*15+i*0.8))*speakLevel*env):(coreMode==='listening'?0.24+0.5*Math.abs(Math.sin(t*9+i*0.7))*env:(0.14+0.1*Math.sin(t*2.4+i*0.7))*env);
       const bh=Math.max(3,amp*18);
-      wctx.fillStyle='#e4e4e7';
-      wctx.globalAlpha=0.35+amp*0.6;
-      wctx.beginPath();
-      wctx.roundRect(i*7.5+3,mid-bh/2,3,bh,2);
-      wctx.fill();
+      wctx.fillStyle=col.hex;
+      wctx.globalAlpha=0.4+amp*0.6;
+      wctx.beginPath();wctx.roundRect(i*7.5+3,mid-bh/2,3,bh,2);wctx.fill();
     }
     wctx.globalAlpha=1;
     requestAnimationFrame(frame);
