@@ -194,7 +194,7 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         # On a standby only reads and dashboard sign-in/out are allowed, so its copy of
         # the state cannot diverge from the primary's before promotion.
         if (not hub.active and request.method in ("POST", "PUT", "PATCH", "DELETE")
-                and request.url.path not in ("/v1/session", "/v1/session/logout")):
+                and request.url.path not in ("/v1/session", "/v1/session/local", "/v1/session/logout")):
             return JSONResponse({"detail": "this control plane is a standby; promote it first "
                                            "(syrus failover promote)", "role": role, "epoch": epoch},
                                 status_code=503)
@@ -749,5 +749,5 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     async def audit_verify():
         return db.audit_verify(lambda payload, sig: crypto.verify(control_pub, payload, sig))
 
-    add_ui(app, admin)
+    add_ui(app, admin, local_signin_enabled=bool(cfg.get("local_signin", True)), audit=db.audit)
     return app

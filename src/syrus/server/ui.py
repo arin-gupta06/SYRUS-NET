@@ -11,7 +11,7 @@ import secrets
 import time
 from typing import Any
 
-from fastapi import Depends, FastAPI, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 
 SESSION_COOKIE = "syrus_session"
@@ -807,13 +807,67 @@ document.addEventListener('click',async e=>{
 })();
 
 // Check existing session cookie on page load with a single lightweight call.
-api('/v1/devices').then(()=>loadAll()).then(ok=>{if(ok){showHud();timer=setInterval(loadAll,2000)}}).catch(()=>{showLogin()});
+// On this laptop the server signs the page in by itself (no token). Elsewhere it refuses
+// and the token form is shown as before.
+async function localSignIn(){
+  try{
+    const r=await fetch('/v1/session/local',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    if(!r.ok) return false;
+    csrf=(await r.json()).csrf; return true;
+  }catch(e){return false}
+}
+(async()=>{
+  if(await localSignIn()){showHud();await loadAll();timer=setInterval(loadAll,2000);return}
+  api('/v1/devices').then(()=>loadAll()).then(ok=>{if(ok){showHud();timer=setInterval(loadAll,2000)}}).catch(()=>{showLogin()});
+})();
 </script>
 </body>
 </html>"""
 
 
-def add_ui(app: FastAPI, admin_dependency) -> None:
+LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+LOOPBACK_NAMES = {"127.0.0.1", "::1", "localhost"}
+
+
+def local_signin_refusal(request: Request, enabled: bool = True) -> str | None:
+    """Why this request may NOT get a token-free session (None means it may).
+
+    Allowed only for the owner's own laptop: the TCP peer is loopback, the page was
+    loaded from https://localhost or 127.0.0.1 (Host header, which defeats DNS
+    rebinding), and the browser says the call comes from that same page (Origin and
+    Sec-Fetch-Site), so no other website can trigger it.
+    """
+    from urllib.parse import urlsplit
+
+    if not enabled:
+        return "local sign-in is turned off in config.json"
+    client = request.client.host if request.client else ""
+    if client not in LOOPBACK_CLIENTS:
+        return "only available on this computer"
+    host = request.headers.get("host", "")
+    if (urlsplit("//" + host).hostname or "") not in LOOPBACK_NAMES:
+        return "open the dashboard at https://localhost or https://127.0.0.1"
+    origin = request.headers.get("origin", "")
+    o = urlsplit(origin)
+    if o.scheme != "https" or o.netloc.lower() != host.lower():
+        return "request did not come from the SYRUS dashboard"
+    fetch_site = request.headers.get("sec-fetch-site")
+    if fetch_site is not None and fetch_site != "same-origin":
+        return "request did not come from the SYRUS dashboard"
+    return None
+
+
+def _issue_session(response: Response) -> dict[str, Any]:
+    sid, csrf = create_session()
+    response.set_cookie(
+        SESSION_COOKIE, sid, max_age=SESSION_TTL_S, httponly=True,
+        secure=True, samesite="strict", path="/",
+    )
+    return {"ok": True, "csrf": csrf, "expires_in_s": SESSION_TTL_S}
+
+
+def add_ui(app: FastAPI, admin_dependency, local_signin_enabled: bool = True,
+           audit: Any = None) -> None:
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     async def index() -> str:
         return PAGE
@@ -824,12 +878,16 @@ def add_ui(app: FastAPI, admin_dependency) -> None:
 
     @app.post("/v1/session", dependencies=[Depends(admin_dependency)])
     async def session(response: Response) -> dict[str, Any]:
-        sid, csrf = create_session()
-        response.set_cookie(
-            SESSION_COOKIE, sid, max_age=SESSION_TTL_S, httponly=True,
-            secure=True, samesite="strict", path="/",
-        )
-        return {"ok": True, "csrf": csrf, "expires_in_s": SESSION_TTL_S}
+        return _issue_session(response)
+
+    @app.post("/v1/session/local")
+    async def local_session(request: Request, response: Response) -> dict[str, Any]:
+        why = local_signin_refusal(request, local_signin_enabled)
+        if why:
+            raise HTTPException(403, why)
+        if audit is not None:
+            audit("user", "session.local_signin", {"client": request.client.host if request.client else ""})
+        return _issue_session(response)
 
     @app.post("/v1/session/logout")
     async def logout(request: Request, response: Response) -> dict[str, bool]:

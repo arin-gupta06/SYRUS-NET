@@ -18,6 +18,10 @@ dependencies = [
   "psutil>=5.9",
   # Windows UI Automation for the autonomous pilot (pilot.task)
   "uiautomation>=2.0.20; sys_platform == 'win32'",
+  # Gmail / Google Calendar connector (OAuth on the device)
+  "google-auth>=2.30",
+  "google-auth-oauthlib>=1.2",
+  "google-api-python-client>=2.130",
 ]
 
 [project.optional-dependencies]
