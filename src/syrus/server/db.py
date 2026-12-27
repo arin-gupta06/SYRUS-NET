@@ -89,6 +89,27 @@ CREATE TABLE IF NOT EXISTS proactive_triggers(
   cooldown_s INTEGER NOT NULL DEFAULT 60, max_fires INTEGER,
   fires INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
   last_fired_at REAL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS consumer_offsets(
+  consumer TEXT PRIMARY KEY, last_seq INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS trigger_firings(
+  trigger_id TEXT NOT NULL, event_id TEXT NOT NULL, task_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'reserved', created_at REAL NOT NULL, finished_at REAL,
+  PRIMARY KEY(trigger_id,event_id), UNIQUE(task_id));
+CREATE INDEX IF NOT EXISTS idx_trigger_firings_status ON trigger_firings(status,created_at);
+CREATE TABLE IF NOT EXISTS control_state(
+  id INTEGER PRIMARY KEY CHECK(id=1), dispatch_enabled INTEGER NOT NULL DEFAULT 1,
+  stop_generation INTEGER NOT NULL DEFAULT 0, stopped_at REAL, stopped_by TEXT, reason TEXT,
+  updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS task_leases(
+  task_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, lease_until REAL NOT NULL,
+  generation INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_task_leases_expiry ON task_leases(lease_until);
+CREATE TABLE IF NOT EXISTS memories(
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, subject TEXT NOT NULL, data TEXT NOT NULL,
+  source TEXT NOT NULL, trust TEXT NOT NULL, sensitivity TEXT NOT NULL,
+  created_at REAL NOT NULL, expires_at REAL, provenance TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_memories_subject_time ON memories(subject,created_at);
+CREATE INDEX IF NOT EXISTS idx_memories_kind_time ON memories(kind,created_at);
 """
 
 GENESIS = "0" * 64
@@ -112,6 +133,9 @@ class Database:
                 last = self._conn.execute("SELECT seq,hash FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
                 self._conn.execute("INSERT INTO audit_state(id,seq,hash) VALUES(1,?,?)",
                                    (last["seq"] if last else 0, last["hash"] if last else GENESIS))
+            self._conn.execute(
+                "INSERT OR IGNORE INTO control_state(id,dispatch_enabled,stop_generation,updated_at) "
+                "VALUES(1,1,0,?)", (time.time(),))
             self._sign_audit_head()
 
     def _ensure_column(self, table: str, column: str, decl: str) -> None:
@@ -310,6 +334,86 @@ class Database:
             self.save_task(t)
             n += 1
         return n
+
+    # -------------------------------------------------------------- task leases
+    def claim_task(self, task_id: str, owner_id: str, ttl_s: float = 45.0,
+                   now: float | None = None) -> bool:
+        """Claim an unowned/expired task. Serialized across processes by SQLite."""
+        now = time.time() if now is None else now
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT owner_id,lease_until,generation FROM task_leases WHERE task_id=?",
+                    (task_id,)).fetchone()
+                if row is not None and row["owner_id"] != owner_id and row["lease_until"] > now:
+                    self._conn.execute("COMMIT")
+                    return False
+                generation = int(row["generation"] if row else 0)
+                if row is None or row["owner_id"] != owner_id:
+                    generation += 1
+                self._conn.execute(
+                    "INSERT INTO task_leases(task_id,owner_id,lease_until,generation,updated_at) "
+                    "VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET owner_id=excluded.owner_id,"
+                    "lease_until=excluded.lease_until,generation=excluded.generation,updated_at=excluded.updated_at",
+                    (task_id, owner_id, now + ttl_s, generation, now))
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def renew_task_lease(self, task_id: str, owner_id: str, ttl_s: float = 45.0) -> bool:
+        now = time.time()
+        return self._exec(
+            "UPDATE task_leases SET lease_until=?,updated_at=? WHERE task_id=? AND owner_id=?",
+            (now + ttl_s, now, task_id, owner_id)) == 1
+
+    def release_task_lease(self, task_id: str, owner_id: str) -> bool:
+        return self._exec("DELETE FROM task_leases WHERE task_id=? AND owner_id=?",
+                          (task_id, owner_id)) == 1
+
+    def clear_task_leases(self) -> int:
+        return self._exec("DELETE FROM task_leases")
+
+    def get_task_lease(self, task_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM task_leases WHERE task_id=?", (task_id,))
+
+    # --------------------------------------------------------------- memory
+    def save_memory(self, memory: dict[str, Any]) -> None:
+        safe = redact_value(memory)
+        self._exec(
+            "INSERT INTO memories(id,kind,subject,data,source,trust,sensitivity,created_at,expires_at,provenance) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,"
+            "trust=excluded.trust,sensitivity=excluded.sensitivity,expires_at=excluded.expires_at,"
+            "provenance=excluded.provenance",
+            (safe["id"], safe["kind"], safe["subject"], json.dumps(safe["data"], sort_keys=True),
+             safe["source"], safe["trust"], safe["sensitivity"], safe["created_at"],
+             safe.get("expires_at"), json.dumps(safe["provenance"], sort_keys=True)))
+
+    @staticmethod
+    def _memory(row: dict[str, Any]) -> dict[str, Any]:
+        row["data"] = json.loads(row["data"])
+        row["provenance"] = json.loads(row["provenance"])
+        return row
+
+    def list_memories(self, subject: str | None = None, kind: str | None = None,
+                      trusted_only: bool = False, limit: int = 100) -> list[dict[str, Any]]:
+        clauses = ["(expires_at IS NULL OR expires_at>?)"]
+        params: list[Any] = [time.time()]
+        if subject:
+            clauses.append("subject=?"); params.append(subject)
+        if kind:
+            clauses.append("kind=?"); params.append(kind)
+        if trusted_only:
+            clauses.append("trust IN ('verified','owner')")
+        params.append(limit)
+        rows = self._all("SELECT * FROM memories WHERE " + " AND ".join(clauses) +
+                         " ORDER BY created_at DESC LIMIT ?", tuple(params))
+        return [self._memory(r) for r in rows]
+
+    def delete_memory(self, memory_id: str) -> bool:
+        return self._exec("DELETE FROM memories WHERE id=?", (memory_id,)) > 0
 
     # --------------------------------------------------------------- approvals
     def add_approval(self, task_id: str, step_id: str, device_id: str, capability: str,
@@ -516,21 +620,91 @@ class Database:
                 "AND expires_at>? AND (max_uses IS NULL OR uses<max_uses)",
                 (grant_id, time.time())) == 1
 
+    # ----------------------------------------------------------- control state
+    def control_state(self) -> dict[str, Any]:
+        row = self._one("SELECT * FROM control_state WHERE id=1")
+        if row is None:  # defensive for an externally-created partial database
+            now = time.time()
+            self._exec("INSERT INTO control_state(id,dispatch_enabled,stop_generation,updated_at) "
+                       "VALUES(1,1,0,?)", (now,))
+            row = self._one("SELECT * FROM control_state WHERE id=1")
+        assert row is not None
+        row["dispatch_enabled"] = bool(row["dispatch_enabled"])
+        return row
+
+    def set_dispatch_enabled(self, enabled: bool, actor: str, reason: str = "") -> dict[str, Any]:
+        """Persist the emergency dispatch gate. Disabling monotonically raises its generation."""
+        now = time.time()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT dispatch_enabled,stop_generation FROM control_state WHERE id=1").fetchone()
+                generation = int(row["stop_generation"] if row else 0)
+                was_enabled = bool(row["dispatch_enabled"] if row else True)
+                if not enabled and was_enabled:
+                    generation += 1
+                self._conn.execute(
+                    "INSERT INTO control_state(id,dispatch_enabled,stop_generation,stopped_at,stopped_by,"
+                    "reason,updated_at) VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                    "dispatch_enabled=excluded.dispatch_enabled,stop_generation=excluded.stop_generation,"
+                    "stopped_at=excluded.stopped_at,stopped_by=excluded.stopped_by,reason=excluded.reason,"
+                    "updated_at=excluded.updated_at",
+                    (1 if enabled else 0, generation, None if enabled else now,
+                     None if enabled else actor, "" if enabled else reason[:500], now))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return self.control_state()
+
+    def dispatch_enabled(self) -> bool:
+        return bool(self.control_state()["dispatch_enabled"])
+
     # --------------------------------------------------------------- world/events
     def append_event(self, event_id: str, ts: float, event_type: str, subject: str,
                      data: dict[str, Any], source: str, sensitivity: str,
-                     expires_at: float | None) -> None:
+                     expires_at: float | None) -> int:
         safe = redact_value(data)
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO events(id,ts,type,subject,data,source,sensitivity,expires_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (event_id, ts, event_type, subject, json.dumps(safe, sort_keys=True),
+                 source, sensitivity, expires_at))
+            return int(cur.lastrowid)
+
+    @staticmethod
+    def _event(row: dict[str, Any]) -> dict[str, Any]:
+        row["data"] = json.loads(row["data"])
+        return row
+
+    def get_event(self, event_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM events WHERE id=?", (event_id,))
+        return self._event(row) if row else None
+
+    def list_events_after(self, seq: int, limit: int = 1000) -> list[dict[str, Any]]:
+        now = time.time()
+        rows = self._all(
+            "SELECT * FROM events WHERE seq>? AND (expires_at IS NULL OR expires_at>?) "
+            "ORDER BY seq ASC LIMIT ?", (seq, now, limit))
+        return [self._event(r) for r in rows]
+
+    def consumer_offset(self, consumer: str) -> int:
+        row = self._one("SELECT last_seq FROM consumer_offsets WHERE consumer=?", (consumer,))
+        return int(row["last_seq"]) if row else 0
+
+    def ack_event(self, consumer: str, seq: int) -> None:
+        now = time.time()
         self._exec(
-            "INSERT INTO events(id,ts,type,subject,data,source,sensitivity,expires_at) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (event_id, ts, event_type, subject, json.dumps(safe, sort_keys=True),
-             source, sensitivity, expires_at))
+            "INSERT INTO consumer_offsets(consumer,last_seq,updated_at) VALUES(?,?,?) "
+            "ON CONFLICT(consumer) DO UPDATE SET last_seq=max(last_seq,excluded.last_seq),"
+            "updated_at=excluded.updated_at", (consumer, seq, now))
 
     def list_events(self, subject: str | None = None, event_type: str | None = None,
                     limit: int = 100, since: float | None = None) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses: list[str] = ["(expires_at IS NULL OR expires_at>?)"]
+        params: list[Any] = [time.time()]
         if subject:
             clauses.append("subject=?")
             params.append(subject)
@@ -543,9 +717,7 @@ class Database:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         params.append(limit)
         rows = self._all(f"SELECT * FROM events{where} ORDER BY seq DESC LIMIT ?", tuple(params))
-        for row in rows:
-            row["data"] = json.loads(row["data"])
-        return rows
+        return [self._event(row) for row in rows]
 
     def upsert_fact(self, fact: dict[str, Any]) -> None:
         safe = redact_value(fact)
@@ -692,6 +864,53 @@ class Database:
         sql = ("SELECT * FROM proactive_triggers WHERE enabled=1 ORDER BY created_at"
                if enabled_only else "SELECT * FROM proactive_triggers ORDER BY created_at")
         return [self._trigger(r) for r in self._all(sql)]  # type: ignore[misc]
+
+    def reserve_trigger_firing(self, trigger_id: str, event_id: str, task_id: str,
+                               now: float) -> tuple[bool, str]:
+        """Atomically enforce trigger enabled/cooldown/budget and reserve one event firing."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT enabled,max_fires,fires,last_fired_at,cooldown_s FROM proactive_triggers "
+                    "WHERE id=?", (trigger_id,)).fetchone()
+                if row is None:
+                    reason = "trigger missing"
+                elif not bool(row["enabled"]):
+                    reason = "trigger disabled"
+                elif row["max_fires"] is not None and row["fires"] >= row["max_fires"]:
+                    reason = "max_fires reached"
+                elif row["last_fired_at"] is not None and now - row["last_fired_at"] < row["cooldown_s"]:
+                    reason = "cooldown active"
+                elif self._conn.execute(
+                        "SELECT 1 FROM trigger_firings WHERE trigger_id=? AND event_id=?",
+                        (trigger_id, event_id)).fetchone():
+                    reason = "event already reserved"
+                else:
+                    self._conn.execute(
+                        "INSERT INTO trigger_firings(trigger_id,event_id,task_id,status,created_at) "
+                        "VALUES(?,?,?,'reserved',?)", (trigger_id, event_id, task_id, now))
+                    self._conn.execute(
+                        "UPDATE proactive_triggers SET fires=fires+1,last_fired_at=? WHERE id=?",
+                        (now, trigger_id))
+                    self._conn.execute("COMMIT")
+                    return True, "reserved"
+                self._conn.execute("COMMIT")
+                return False, reason
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def finish_trigger_firing(self, trigger_id: str, event_id: str, status: str) -> None:
+        self._exec("UPDATE trigger_firings SET status=?,finished_at=? WHERE trigger_id=? AND event_id=?",
+                   (status, time.time(), trigger_id, event_id))
+
+    def get_trigger_firing(self, trigger_id: str, event_id: str) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM trigger_firings WHERE trigger_id=? AND event_id=?",
+                         (trigger_id, event_id))
+
+    def list_pending_trigger_firings(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM trigger_firings WHERE status='reserved' ORDER BY created_at")
 
     def delete_trigger(self, trigger_id: str) -> bool:
         return self._exec("DELETE FROM proactive_triggers WHERE id=?", (trigger_id,)) > 0

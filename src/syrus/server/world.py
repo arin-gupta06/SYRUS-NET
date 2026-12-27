@@ -44,6 +44,7 @@ class WorldModel:
     def __init__(self, db: Database):
         self.db = db
         self._lock = threading.RLock()
+        self._event_emitter: Callable[..., dict[str, Any]] | None = None
         self._cache: dict[tuple[str, str, str], dict[str, Any]] = {}
         for fact in self.db.list_facts(include_expired=False, limit=10000):
             self._cache[self._key(fact)] = fact
@@ -89,9 +90,15 @@ class WorldModel:
             self.db.upsert_fact(fact)
             self._cache[self._key(fact)] = fact
         if event_type:
-            self.record_event(event_type, subject, event_data or {"predicate": predicate},
-                              source=source, sensitivity=sensitivity, ttl_s=ttl_s)
+            emit = self._event_emitter or self.record_event
+            emit(event_type, subject, event_data or {"predicate": predicate},
+                 source=source, sensitivity=sensitivity, ttl_s=ttl_s)
         return dict(fact)
+
+    def set_event_emitter(self, emitter: Callable[..., dict[str, Any]] | None) -> None:
+        """Route every internal event through the durable bus once it is constructed."""
+        with self._lock:
+            self._event_emitter = emitter
 
     def record_event(self, event_type: str, subject: str, data: dict[str, Any],
                      *, source: str = "system", sensitivity: str = "internal",
@@ -111,8 +118,8 @@ class WorldModel:
             "sensitivity": sensitivity, "expires_at": now + ttl_s if ttl_s else None,
         }
         with self._lock:
-            self.db.append_event(event["id"], now, event_type, subject, event["data"], source,
-                                 sensitivity, event["expires_at"])
+            event["seq"] = self.db.append_event(event["id"], now, event_type, subject, event["data"], source,
+                                                  sensitivity, event["expires_at"])
         return event
 
     def facts(self, subject: str | None = None, predicate: str | None = None,
@@ -166,37 +173,98 @@ class WorldModel:
 
 
 class EventBus:
-    """Small in-process notification layer backed by the durable world event log."""
+    """Durable ordered event delivery with optional named consumers.
+
+    Anonymous subscribers are in-process notifications. A named consumer owns a durable
+    sequence cursor: events are replayed after restart and acknowledged only after its
+    callback returns. Delivery is at-least-once; consumers must make effects idempotent.
+    """
 
     def __init__(self, world: WorldModel):
         self.world = world
-        self._subscribers: dict[str, list[Callable[[dict[str, Any]], None]]] = {}
+        self._subscribers: dict[
+            str, list[tuple[Callable[[dict[str, Any]], None], str | None]]
+        ] = {}
         self._lock = threading.RLock()
+        self._delivering: set[str] = set()
+        self.world.set_event_emitter(self.publish)
 
-    def subscribe(self, event_type: str, callback: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
+    def subscribe(self, event_type: str, callback: Callable[[dict[str, Any]], None],
+                  *, consumer: str | None = None) -> Callable[[], None]:
         if event_type != "*":
             _validate_token(event_type, "event_type")
+        if consumer is not None:
+            _validate_token(consumer, "consumer")
+        entry = (callback, consumer)
         with self._lock:
-            self._subscribers.setdefault(event_type, []).append(callback)
+            self._subscribers.setdefault(event_type, []).append(entry)
 
         def unsubscribe() -> None:
             with self._lock:
-                callbacks = self._subscribers.get(event_type, [])
-                if callback in callbacks:
-                    callbacks.remove(callback)
+                entries = self._subscribers.get(event_type, [])
+                if entry in entries:
+                    entries.remove(entry)
         return unsubscribe
+
+    def _anonymous_callbacks(self, event: dict[str, Any]) -> list[Callable[[dict[str, Any]], None]]:
+        with self._lock:
+            entries = [*self._subscribers.get(event["type"], []),
+                       *self._subscribers.get("*", [])]
+        return [cb for cb, consumer in entries if consumer is None]
+
+    def _consumer_callbacks(self, consumer: str, event_type: str
+                            ) -> list[Callable[[dict[str, Any]], None]]:
+        with self._lock:
+            entries = [*self._subscribers.get(event_type, []), *self._subscribers.get("*", [])]
+        return [cb for cb, name in entries if name == consumer]
+
+    def _consumers(self) -> set[str]:
+        with self._lock:
+            return {name for entries in self._subscribers.values() for _, name in entries if name}
 
     def publish(self, event_type: str, subject: str, data: dict[str, Any],
                 *, source: str = "system", sensitivity: str = "internal",
                 ttl_s: int | None = None) -> dict[str, Any]:
         event = self.world.record_event(event_type, subject, data, source=source,
                                         sensitivity=sensitivity, ttl_s=ttl_s)
-        with self._lock:
-            callbacks = list(self._subscribers.get(event_type, []))
-            callbacks += list(self._subscribers.get("*", []))
-        for callback in callbacks:
+        for callback in self._anonymous_callbacks(event):
             try:
                 callback(event)
             except Exception:
                 log.exception("event subscriber failed for %s", event_type)
+        # Named consumers always advance from their durable cursor in sequence order.
+        for consumer in self._consumers():
+            self.replay_consumer(consumer)
         return event
+
+    def replay_consumer(self, consumer: str, batch: int = 500) -> int:
+        """Deliver all pending events in order. Returns the number acknowledged."""
+        with self._lock:
+            if consumer in self._delivering:
+                return 0  # a callback published another event; the outer loop will see it
+            self._delivering.add(consumer)
+        delivered = 0
+        try:
+            while True:
+                offset = self.world.db.consumer_offset(consumer)
+                events = self.world.db.list_events_after(offset, batch)
+                if not events:
+                    return delivered
+                for event in events:
+                    callbacks = self._consumer_callbacks(consumer, event["type"])
+                    try:
+                        for callback in callbacks:
+                            callback(event)
+                    except Exception:
+                        log.exception("durable consumer %s failed at event %s", consumer, event["id"])
+                        return delivered
+                    self.world.db.ack_event(consumer, int(event["seq"]))
+                    delivered += 1
+                # Loop again even for a short batch: callbacks may have emitted new events
+                # while this consumer was marked as delivering.
+        finally:
+            with self._lock:
+                self._delivering.discard(consumer)
+
+    def close(self) -> None:
+        self.world.set_event_emitter(None)

@@ -19,6 +19,7 @@ from .consent import ConstraintError, validate_constraints
 from .db import Database
 from .goals import GoalEngine, GoalError
 from .hub import Hub, sanitize_capabilities
+from .memory import MemoryError, MemoryStore
 from .models import HttpOllamaClient, ModelBroker, ModelRegistry
 from ..common.wireguard import OverlayError, WireGuardAdapter, validate_public_key
 from .orchestrator import Orchestrator, PlannerLike
@@ -160,7 +161,8 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
                         max_target_concurrency=int(cfg.get("max_target_concurrency", 1)),
                         world=world)
     bus = EventBus(world)
-    goals = GoalEngine(db, orch, world=world)
+    memory = MemoryStore(db)
+    goals = GoalEngine(db, orch, world=world, bus=bus, memory=memory)
     proactive = ProactiveEngine(db, orch, bus, goals=goals)
     voice = VoicePermitService(db, orch)
 
@@ -173,13 +175,21 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
                 db.audit("model-router", "refresh_failed", {"error": str(exc)[:300]})
         # A standby keeps restored tasks and approvals untouched until it is promoted.
         recovered = await orch.recover() if hub.active else []
+        replayed_goals = goals.start() if hub.active else 0
+        replayed_events = proactive.start() if hub.active else 0
         db.audit("server", "server.started", {"recovered_tasks": recovered,
+                                               "replayed_goals": replayed_goals,
+                                               "replayed_events": replayed_events,
                                                "data_protected": data_protected,
                                                "role": role, "epoch": epoch})
-        world.record_event("server.started", "system:control", {"recovered_tasks": recovered},
-                           source="system", sensitivity="internal")
+        bus.publish("server.started", "system:control", {"recovered_tasks": recovered,
+                                                           "replayed_goals": replayed_goals,
+                                                           "replayed_events": replayed_events},
+                    source="system", sensitivity="internal")
         yield
         proactive.close()
+        goals.close()
+        bus.close()
         await orch.shutdown()
         db.audit("server", "server.stopped", {})
         db.close()
@@ -188,6 +198,7 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     app.state.db, app.state.hub, app.state.orch = db, hub, orch
     app.state.world, app.state.bus = world, bus
     app.state.goals, app.state.proactive, app.state.voice = goals, proactive, voice
+    app.state.memory = memory
 
     @app.middleware("http")
     async def standby_is_read_only(request: Request, call_next):
@@ -428,6 +439,21 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         db.audit("user", "world.purged", {"count": count})
         return {"purged": count}
 
+    @app.get("/v1/memory", dependencies=[Depends(admin)])
+    async def memories(subject: str | None = None, kind: str | None = None,
+                       trusted_only: bool = True, limit: int = 100):
+        try:
+            return memory.query(subject=subject, kind=kind, trusted_only=trusted_only, limit=limit)
+        except MemoryError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete("/v1/memory/{memory_id}", dependencies=[Depends(admin)])
+    async def delete_memory(memory_id: str):
+        if not db.delete_memory(memory_id):
+            raise HTTPException(404, "no such memory")
+        db.audit("user", "memory.deleted", {"memory_id": memory_id})
+        return {"deleted": True}
+
     @app.get("/v1/events", dependencies=[Depends(admin)])
     async def events(subject: str | None = None, event_type: str | None = None,
                      limit: int = 100, since: float | None = None):
@@ -628,13 +654,20 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         except GoalError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.get("/v1/admin/emergency-stop", dependencies=[Depends(admin)])
+    async def emergency_stop_status():
+        state = db.control_state()
+        return {**state, "emergency_stop": not state["dispatch_enabled"]}
+
     @app.post("/v1/admin/emergency-stop", dependencies=[Depends(admin)])
-    async def emergency_stop():
-        return goals.stop_all()
+    async def emergency_stop(body: dict[str, Any] | None = None):
+        return goals.stop_all(reason=str((body or {}).get("reason", "owner emergency stop"))[:500])
 
     @app.post("/v1/admin/emergency-stop/clear", dependencies=[Depends(admin)])
     async def clear_emergency_stop():
-        return goals.clear_emergency_stop()
+        result = goals.clear_emergency_stop()
+        result["resumed_proactive"] = proactive.resume_pending()
+        return result
 
     # ------------------------------------------------------ proactive triggers
     @app.post("/v1/proactive/triggers", dependencies=[Depends(admin)])

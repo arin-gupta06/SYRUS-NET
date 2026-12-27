@@ -7,6 +7,7 @@ import time
 import uuid
 from typing import Any
 
+from ..common.crypto import canonical, sha256_hex
 from .db import Database
 from .goals import GoalEngine
 from .orchestrator import Orchestrator
@@ -30,7 +31,12 @@ class ProactiveEngine:
         self.bus = bus
         self.goals = goals
         self._lock = threading.RLock()
-        self._unsubscribe = self.bus.subscribe("*", self._on_event)
+        self._unsubscribe = self.bus.subscribe("*", self._on_event, consumer="proactive")
+
+    def start(self) -> int:
+        """Resume reserved work, then replay every event after the durable cursor."""
+        self.resume_pending()
+        return self.bus.replay_consumer("proactive")
 
     def close(self) -> None:
         self._unsubscribe()
@@ -85,6 +91,8 @@ class ProactiveEngine:
     def _evaluate(self, trig: dict[str, Any], event: dict[str, Any], now: float) -> tuple[bool, str]:
         if not trig["enabled"]:
             return False, "trigger disabled"
+        if event.get("ts") is not None and float(event["ts"]) < float(trig["created_at"]):
+            return False, "event predates trigger"
         if self.goals is not None and self.goals.emergency_stop:
             return False, "emergency stop is active"
         if trig["event_type"] != "*" and trig["event_type"] != event.get("type"):
@@ -112,6 +120,39 @@ class ProactiveEngine:
             "policy_note": "intent will be routed through Orchestrator + PolicyEngine (never auto-granted)",
         }
 
+    @staticmethod
+    def _task_id(trigger_id: str, event_id: str) -> str:
+        return "tsk_p_" + sha256_hex(canonical([trigger_id, event_id]))[:16]
+
+    def _submit_reserved(self, firing: dict[str, Any], intent: str | None = None) -> bool:
+        trig = self.db.get_trigger(firing["trigger_id"])
+        if trig is None:
+            self.db.finish_trigger_firing(firing["trigger_id"], firing["event_id"], "orphaned")
+            return False
+        if intent is None:
+            event = self.db.get_event(firing["event_id"])
+            if event is None:
+                return False
+            intent = self._render_intent(trig["intent_template"], event)
+        try:
+            task = self.orch.submit_intent(intent, source_taint="external",
+                                           task_id=firing["task_id"])
+        except ValueError:
+            return False  # persistent stop: keep the reservation for explicit resume
+        self.db.finish_trigger_firing(firing["trigger_id"], firing["event_id"], "submitted")
+        current = self.db.get_trigger(firing["trigger_id"]) or trig
+        self.db.audit("proactive", "proactive.triggered", {
+            "trigger_id": firing["trigger_id"], "event_id": firing["event_id"],
+            "task_id": task["id"], "fires": current["fires"], "source_taint": "external",
+        })
+        return True
+
+    def resume_pending(self) -> int:
+        done = 0
+        for firing in self.db.list_pending_trigger_firings():
+            done += int(self._submit_reserved(firing))
+        return done
+
     def _on_event(self, event: dict[str, Any]) -> None:
         now = time.time()
         with self._lock:
@@ -119,12 +160,12 @@ class ProactiveEngine:
                 ok, _ = self._evaluate(trig, event, now)
                 if not ok:
                     continue
+                task_id = self._task_id(trig["id"], event["id"])
+                reserved, _ = self.db.reserve_trigger_firing(
+                    trig["id"], event["id"], task_id, now)
+                if not reserved:
+                    continue
+                firing = {"trigger_id": trig["id"], "event_id": event["id"],
+                          "task_id": task_id}
                 intent = self._render_intent(trig["intent_template"], event)
-                trig["fires"] += 1
-                trig["last_fired_at"] = now
-                self.db.save_trigger(trig)
-                task = self.orch.submit_intent(intent)
-                self.db.audit("proactive", "proactive.triggered", {
-                    "trigger_id": trig["id"], "event_id": event.get("id"),
-                    "task_id": task["id"], "fires": trig["fires"],
-                })
+                self._submit_reserved(firing, intent)

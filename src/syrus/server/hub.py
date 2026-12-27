@@ -104,6 +104,8 @@ class Hub:
                         context: dict[str, Any] | None) -> dict[str, Any]:
         if not self.active:
             return {"ok": False, "error": "this control plane is a standby and does not dispatch"}
+        if not self.db.dispatch_enabled():
+            return {"ok": False, "error": "emergency stop is active; dispatch fenced"}
         conn = conns.get(target_id)
         if conn is None:
             return {"ok": False, "error": f"{target_type} offline"}
@@ -141,8 +143,11 @@ class Hub:
                     event_data={"job_id": job_id, "capability": capability,
                                 "target_type": target_type, "target_id": target_id})
         try:
-            await conn.ws.send_json({"type": "job", "job": job, "sig": signature})
-            result = await asyncio.wait_for(fut, timeout)
+            if not self.db.dispatch_enabled():
+                result = {"ok": False, "error": "emergency stop activated before network send"}
+            else:
+                await conn.ws.send_json({"type": "job", "job": job, "sig": signature})
+                result = await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError:
             result = {"ok": False, "error": f"timed out after {timeout:.0f}s"}
         except Exception as exc:  # connection dropped while sending

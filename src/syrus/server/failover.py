@@ -69,9 +69,15 @@ def promote(data_dir: Path) -> dict[str, Any]:
     role, epoch = role_and_epoch(cfg)
     new_epoch = epoch + 1
     _set_role(data_dir, "primary", new_epoch)
+    # A higher epoch fences the old primary. Its process-scoped leases cannot own work here.
+    db = Database(Path(data_dir) / "syrus.db")
+    released_leases = db.clear_task_leases()
+    db.close()
     _audit(data_dir, "control.promoted", {"from_role": role, "epoch": new_epoch,
-                                          "host": socket.gethostname()})
-    return {"role": "primary", "epoch": new_epoch, "previous_role": role}
+                                          "host": socket.gethostname(),
+                                          "released_task_leases": released_leases})
+    return {"role": "primary", "epoch": new_epoch, "previous_role": role,
+            "released_task_leases": released_leases}
 
 
 def demote(data_dir: Path) -> dict[str, Any]:

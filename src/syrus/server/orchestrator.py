@@ -45,6 +45,8 @@ BUDGET_LIMITS = {
     "max_replans": (0, 5),
 }
 PLANNER_CALL_TIMEOUT_S = 180.0
+TASK_LEASE_TTL_S = 8.0
+TASK_LEASE_RENEW_S = 2.0
 
 
 def normalize_budget(raw: dict[str, Any] | None) -> dict[str, int]:
@@ -88,7 +90,16 @@ class Orchestrator:
         self._task_handles: dict[str, asyncio.Task] = {}
         self._cancel_requested: set[str] = set()
         self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._recovery_waiters: dict[str, asyncio.Task] = {}
         self._shutting_down = False
+        self.instance_id = "orch_" + uuid.uuid4().hex[:16]
+
+    def _require_dispatch_enabled(self) -> dict[str, Any]:
+        state = self.db.control_state()
+        if not state["dispatch_enabled"]:
+            raise ValueError(f"emergency stop is active (generation {state['stop_generation']}): "
+                             f"{state.get('reason') or 'dispatch disabled'}")
+        return state
 
     # ------------------------------------------------------------ public API
     def registry_view(self) -> dict[str, Any]:
@@ -106,8 +117,16 @@ class Orchestrator:
 
     def submit_intent(self, intent: str, budget: dict[str, Any] | None = None,
                       source_taint: str = "model",
-                      context: list[dict[str, str]] | None = None) -> dict[str, Any]:
-        task = self._new_task("intent", intent, budget, source_taint)
+                      context: list[dict[str, str]] | None = None,
+                      task_id: str | None = None,
+                      goal_id: str | None = None) -> dict[str, Any]:
+        self._require_dispatch_enabled()
+        if task_id:
+            existing = self.db.get_task(task_id)
+            if existing is not None:
+                return existing
+        task = self._new_task("intent", intent, budget, source_taint, task_id=task_id,
+                              goal_id=goal_id)
         if context:
             safe_ctx = [
                 {"role": "assistant" if m.get("role") == "assistant" else "user",
@@ -119,25 +138,30 @@ class Orchestrator:
                 self.db.save_task(task)
         self.db.audit("user", "task.submitted", {"task_id": task["id"], "intent": intent,
                                                   "source_taint": source_taint})
-        self._spawn(self._guard(task, self._run_intent(task)), task["id"])
+        if self.db.claim_task(task["id"], self.instance_id, TASK_LEASE_TTL_S):
+            self._spawn(self._guard(task, self._run_intent(task)), task["id"])
         return task
 
     def submit_direct(self, device: str, capability: str, args: dict[str, Any],
                       budget: dict[str, Any] | None = None,
                       source_taint: str = "owner") -> dict[str, Any]:
+        self._require_dispatch_enabled()
         task = self._new_task("direct", f"{capability} on {device}", budget, source_taint)
         self.db.audit("user", "task.submitted", {"task_id": task["id"], "direct": True,
                                                   "source_taint": source_taint})
-        self._spawn(self._guard(task, self._run_direct(task, device, capability, args)), task["id"])
+        if self.db.claim_task(task["id"], self.instance_id, TASK_LEASE_TTL_S):
+            self._spawn(self._guard(task, self._run_direct(task, device, capability, args)), task["id"])
         return task
 
     def submit_agent(self, agent: str, capability: str, args: dict[str, Any],
                      budget: dict[str, Any] | None = None,
                      source_taint: str = "owner") -> dict[str, Any]:
+        self._require_dispatch_enabled()
         task = self._new_task("direct", f"{capability} on agent {agent}", budget, source_taint)
         self.db.audit("user", "task.submitted", {"task_id": task["id"], "agent": True,
                                                   "source_taint": source_taint})
-        self._spawn(self._guard(task, self._run_agent(task, agent, capability, args)), task["id"])
+        if self.db.claim_task(task["id"], self.instance_id, TASK_LEASE_TTL_S):
+            self._spawn(self._guard(task, self._run_agent(task, agent, capability, args)), task["id"])
         return task
 
     def dry_run_target(self, target_type: str, target: str, capability: str,
@@ -217,8 +241,20 @@ class Orchestrator:
                 self._cancel_requested.discard(task_id)
         t.add_done_callback(_done)
 
+    async def _lease_heartbeat(self, task_id: str, owner_task: asyncio.Task) -> None:
+        while True:
+            await asyncio.sleep(TASK_LEASE_RENEW_S)
+            if not self.db.renew_task_lease(task_id, self.instance_id, TASK_LEASE_TTL_S):
+                self.db.audit("orchestrator", "task.lease_lost",
+                              {"task_id": task_id, "owner_id": self.instance_id})
+                owner_task.cancel()
+                return
+
     async def _guard(self, task: dict[str, Any], coro) -> None:
-        """Turn operator cancellation into a terminal state without masking shutdown."""
+        """Hold the durable task lease and turn operator cancellation into a terminal state."""
+        owner_task = asyncio.current_task()
+        assert owner_task is not None
+        heartbeat = asyncio.create_task(self._lease_heartbeat(task["id"], owner_task))
         try:
             await coro
         except asyncio.CancelledError:
@@ -237,6 +273,10 @@ class Orchestrator:
             self.db.save_task(current)
             self.db.audit("orchestrator", "task.finished",
                           {"task_id": current["id"], "status": "cancelled"})
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+            self.db.release_task_lease(task["id"], self.instance_id)
 
     def _target_semaphore(self, key: str) -> asyncio.Semaphore:
         sem = self._semaphores.get(key)
@@ -245,15 +285,41 @@ class Orchestrator:
             self._semaphores[key] = sem
         return sem
 
+    def _schedule_recovery_after_lease(self, task_id: str, lease_until: float) -> None:
+        if task_id in self._recovery_waiters or self._shutting_down:
+            return
+
+        async def retry() -> None:
+            try:
+                await asyncio.sleep(max(0.05, lease_until - time.time() + 0.05))
+                self._recovery_waiters.pop(task_id, None)
+                if not self._shutting_down:
+                    await self.recover()
+            finally:
+                self._recovery_waiters.pop(task_id, None)
+
+        waiter = asyncio.create_task(retry())
+        self._recovery_waiters[task_id] = waiter
+        self._tasks.add(waiter)
+        waiter.add_done_callback(self._tasks.discard)
+
     async def recover(self) -> list[str]:
         """Resume durable work after a control-plane restart.
 
         Read-only operations interrupted in flight are retried safely. Non-idempotent
         operations are marked 'unknown' instead of being blindly executed again.
-        Pending approvals are restored from the database.
+        Pending approvals are restored from the database. A persisted emergency stop
+        fences all recovery until the owner explicitly clears it.
         """
+        if not self.db.dispatch_enabled():
+            return []
         recovered: list[str] = []
         for task in self.db.list_active_tasks():
+            if not self.db.claim_task(task["id"], self.instance_id, TASK_LEASE_TTL_S):
+                lease = self.db.get_task_lease(task["id"])
+                if lease is not None:
+                    self._schedule_recovery_after_lease(task["id"], float(lease["lease_until"]))
+                continue
             if task["status"] == "planning":
                 task["status"] = "failed"
                 task["error"] = "control plane restarted while the task was being planned"
@@ -261,6 +327,7 @@ class Orchestrator:
                 self.db.save_task(task)
                 self.db.audit("orchestrator", "task.finished",
                               {"task_id": task["id"], "status": "failed", "recovered": True})
+                self.db.release_task_lease(task["id"], self.instance_id)
                 continue
             for step in task.get("steps", []):
                 if step["status"] in ("running", "reconciling"):
@@ -362,14 +429,16 @@ class Orchestrator:
 
     def _new_task(self, kind: str, intent: str,
                   budget: dict[str, Any] | None = None,
-                  source_taint: str = "owner") -> dict[str, Any]:
+                  source_taint: str = "owner", task_id: str | None = None,
+                  goal_id: str | None = None) -> dict[str, Any]:
         if source_taint not in TAINT_LEVELS:
             raise ValueError(f"unknown source taint '{source_taint}'")
-        task = {"id": "tsk_" + uuid.uuid4().hex[:10], "kind": kind, "intent": intent, "status": "planning",
+        task = {"id": task_id or "tsk_" + uuid.uuid4().hex[:10], "kind": kind, "intent": intent, "status": "planning",
                 "created_at": time.time(), "finished_at": None, "clarification": None,
                 "error": None, "steps": [], "budget": normalize_budget(budget),
                 "usage": {"steps_started": 0, "dispatch_attempts": 0, "result_bytes": 0},
-                "execution_started_at": None, "source_taint": source_taint}
+                "execution_started_at": None, "source_taint": source_taint,
+                "goal_id": goal_id}
         self.db.save_task(task)
         if self.world is not None:
             try:
@@ -377,8 +446,8 @@ class Orchestrator:
                     f"task:{task['id']}", "status",
                     {"status": "planning", "kind": kind, "source_taint": source_taint},
                     source="system", ttl_s=7 * 24 * 3600, sensitivity="internal",
-                    provenance={"task_id": task["id"]}, event_type="task.created",
-                    event_data={"task_id": task["id"], "kind": kind,
+                    provenance={"task_id": task["id"], "goal_id": goal_id}, event_type="task.created",
+                    event_data={"task_id": task["id"], "goal_id": goal_id, "kind": kind,
                                 "source_taint": source_taint})
             except Exception:
                 pass
@@ -389,6 +458,7 @@ class Orchestrator:
         task["error"] = error
         task["finished_at"] = time.time()
         self.db.save_task(task)
+        self.db.release_task_lease(task["id"], self.instance_id)
         self.db.audit("orchestrator", "task.finished", {"task_id": task["id"], "status": status, "error": error})
         if self.world is not None:
             try:
@@ -398,8 +468,10 @@ class Orchestrator:
                      "steps": [{"id": s["id"], "capability": s["capability"], "status": s["status"]}
                                for s in task.get("steps", [])]},
                     source="system", ttl_s=7 * 24 * 3600, sensitivity="internal",
-                    provenance={"task_id": task["id"]}, event_type="task.finished",
-                    event_data={"task_id": task["id"], "status": status, "error": error})
+                    provenance={"task_id": task["id"], "goal_id": task.get("goal_id")},
+                    event_type="task.finished",
+                    event_data={"task_id": task["id"], "goal_id": task.get("goal_id"),
+                                "status": status, "error": error})
             except Exception:
                 pass
 
@@ -824,6 +896,10 @@ class Orchestrator:
         self.db.save_task(task)
 
     async def _execute(self, task: dict[str, Any]) -> None:
+        lease = self.db.get_task_lease(task["id"])
+        if lease is None or lease["owner_id"] != self.instance_id:
+            if not self.db.claim_task(task["id"], self.instance_id, TASK_LEASE_TTL_S):
+                return
         if task.get("kind") == "intent" and task.get("planning"):
             await self._resume_intent(task)
             return
@@ -961,6 +1037,15 @@ class Orchestrator:
             self._finish(task, "failed", "no step succeeded" + (f"; {stopped}" if stopped else ""))
 
     async def _run_step(self, task: dict[str, Any], step: dict[str, Any]) -> None:
+        state = self.db.control_state()
+        if not state["dispatch_enabled"]:
+            step.update(status="cancelled", error="emergency stop is active; dispatch fenced")
+            task["cancel_requested"] = True
+            return
+        lease = self.db.get_task_lease(task["id"])
+        if lease is None or lease["owner_id"] != self.instance_id or lease["lease_until"] <= time.time():
+            step.update(status="interrupted", error="this process no longer owns the task lease")
+            return
         target_type = step.get("target_type", "device")
         host_device_id = step.get("host_device_id")
         if target_type == "agent":
@@ -1026,6 +1111,15 @@ class Orchestrator:
                 return
             task["usage"]["dispatch_attempts"] += 1
             self.db.save_task(task)
+            state = self.db.control_state()
+            lease = self.db.get_task_lease(task["id"])
+            if not state["dispatch_enabled"]:
+                step.update(status="cancelled", error="emergency stop activated before dispatch")
+                task["cancel_requested"] = True
+                return
+            if lease is None or lease["owner_id"] != self.instance_id or lease["lease_until"] <= time.time():
+                step.update(status="interrupted", error="task lease lost before dispatch")
+                return
             elapsed = time.time() - (task.get("execution_started_at") or time.time())
             remaining = max(0.1, task["budget"]["max_duration_s"] - elapsed)
             attempt_timeout = min(timeout, remaining)
@@ -1040,7 +1134,9 @@ class Orchestrator:
                            "idempotency_key": idempotency_key,
                            "policy_effect": decision.effect, "policy_rule": decision.rule,
                            "approval_id": step.get("approval_id"), "grant_id": grant_id,
-                           "device_id": host_device_id}
+                           "device_id": host_device_id,
+                           "stop_generation": state["stop_generation"],
+                           "lease_generation": lease["generation"]}
                 if target_type == "agent":
                     try:
                         result = await self.hub.dispatch_agent(
