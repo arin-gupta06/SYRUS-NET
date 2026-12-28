@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import crypto
 from ..common.capabilities import CATALOG, catalog_for_prompt
+from ..common.discovery import discover_lan
 from ..common.security import secure_path
 from .consent import ConstraintError, validate_constraints
 from .db import Database
@@ -976,6 +977,13 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         sig_ok = bool(signature) and crypto.verify(public_key, payload, signature)
         key_matches = public_key == control_pub
         return {"valid": sig_ok and key_matches, "signature_ok": sig_ok, "key_matches": key_matches}
+
+    @app.get("/v1/network/discover", dependencies=[Depends(admin)])
+    async def network_discover(mdns: bool = False):
+        """Read-only agentless LAN/mDNS discovery. Entries are always untrusted observations."""
+        result = discover_lan(include_mdns=mdns)
+        db.audit("user", "network.discovered", {"count": result["count"], "mdns": mdns})
+        return result
 
     add_ui(app, admin, local_signin_enabled=bool(cfg.get("local_signin", True)), audit=db.audit)
     return app
