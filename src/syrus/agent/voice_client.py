@@ -1,9 +1,12 @@
 """Hands-free voice client loop: local STT/TTS + Voice ID + challenge-bound approvals."""
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Callable, Protocol
 
 import httpx
@@ -134,6 +137,80 @@ class WindowsSapiTTS:
                            capture_output=True, timeout=15, check=False)
         except Exception:
             pass
+
+
+class PiperTTS:
+    """Offline neural TTS via a local ``piper`` binary and ONNX voice model.
+
+    Falls back to ``fallback`` (default ``WindowsSapiTTS``) if ``piper`` or the model
+    file is not installed or synthesis fails, so voice stays usable offline with zero
+    hard dependency. Invoked with argument lists (no shell).
+    """
+
+    def __init__(
+        self,
+        model_path: str | Path | None = None,
+        *,
+        piper_bin: str | None = None,
+        fallback: SpeechOutput | None = None,
+        timeout_s: float = 20.0,
+    ):
+        self.model_path = Path(model_path) if model_path else None
+        self.piper_bin = piper_bin or shutil.which("piper")
+        self.fallback = fallback if fallback is not None else WindowsSapiTTS()
+        self.timeout_s = timeout_s
+
+    def available(self) -> bool:
+        return bool(self.piper_bin and self.model_path and self.model_path.is_file())
+
+    def _play_wav(self, wav_path: Path) -> bool:
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
+                return True
+            except Exception:
+                return False
+        player = shutil.which("aplay") or shutil.which("afplay")
+        if not player:
+            return False
+        try:
+            res = subprocess.run([player, str(wav_path)], capture_output=True,
+                                 timeout=self.timeout_s, check=False)
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    def speak(self, text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        if not self.available():
+            self.fallback.speak(cleaned)
+            return
+        assert self.piper_bin is not None and self.model_path is not None
+        print(f"SYRUS: {cleaned}")
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+                wav_path = Path(tmp.name)
+            try:
+                res = subprocess.run(
+                    [self.piper_bin, "--model", str(self.model_path), "--output_file", str(wav_path)],
+                    input=cleaned.encode("utf-8"),
+                    capture_output=True,
+                    timeout=self.timeout_s,
+                    check=False,
+                )
+                if res.returncode != 0 or not wav_path.exists() or wav_path.stat().st_size == 0:
+                    self.fallback.speak(cleaned)
+                    return
+                if not self._play_wav(wav_path):
+                    self.fallback.speak(cleaned)
+            finally:
+                wav_path.unlink(missing_ok=True)
+        except Exception:
+            self.fallback.speak(cleaned)
 
 
 class HandsFreeClient:
