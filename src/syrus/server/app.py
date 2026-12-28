@@ -528,6 +528,29 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         db.audit("user", "memory.deleted", {"memory_id": memory_id})
         return {"deleted": True}
 
+    @app.post("/v1/memory/{memory_id}/promote", dependencies=[Depends(admin)])
+    async def promote_memory(memory_id: str, req: dict[str, Any]):
+        target_kind = str(req.get("target_kind", "")).strip()
+        try:
+            promoted = memory.promote(
+                memory_id,
+                target_kind,
+                subject=req.get("subject"),
+                summary=req.get("summary"),
+                sensitivity=req.get("sensitivity"),
+                ttl_s=req.get("ttl_s"),
+            )
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except MemoryError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        db.audit("user", "memory.promoted", {
+            "source_id": memory_id,
+            "promoted_id": promoted["id"],
+            "target_kind": target_kind,
+        })
+        return promoted
+
     @app.get("/v1/events", dependencies=[Depends(admin)])
     async def events(subject: str | None = None, event_type: str | None = None,
                      limit: int = 100, since: float | None = None):
@@ -926,6 +949,33 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     @app.get("/v1/audit/verify", dependencies=[Depends(admin)])
     async def audit_verify():
         return db.audit_verify(lambda payload, sig: crypto.verify(control_pub, payload, sig))
+
+    @app.get("/v1/audit/anchor", dependencies=[Depends(admin)])
+    async def audit_anchor():
+        """Export a signed snapshot of the current audit hash-chain head for off-host anchoring."""
+        status = db.audit_verify(lambda payload, sig: crypto.verify(control_pub, payload, sig))
+        rows = db.audit_list(1)
+        head = rows[0] if rows else None
+        payload = {
+            "purpose": "syrus-audit-anchor",
+            "seq": head["seq"] if head else 0,
+            "hash": head["hash"] if head else "0" * 64,
+            "entries": status.get("entries", 0),
+            "verified": bool(status.get("ok", False)),
+            "anchored_at": time.time(),
+        }
+        signature = crypto.sign(control_key, payload)
+        return {**payload, "signature": signature, "public_key": control_pub}
+
+    @app.post("/v1/audit/anchor/verify", dependencies=[Depends(admin)])
+    async def audit_anchor_verify(anchor: dict[str, Any]):
+        """Verify an exported audit anchor signature against this control plane's public key."""
+        signature = str(anchor.get("signature", ""))
+        public_key = str(anchor.get("public_key", control_pub))
+        payload = {k: v for k, v in anchor.items() if k not in ("signature", "public_key")}
+        sig_ok = bool(signature) and crypto.verify(public_key, payload, signature)
+        key_matches = public_key == control_pub
+        return {"valid": sig_ok and key_matches, "signature_ok": sig_ok, "key_matches": key_matches}
 
     add_ui(app, admin, local_signin_enabled=bool(cfg.get("local_signin", True)), audit=db.audit)
     return app

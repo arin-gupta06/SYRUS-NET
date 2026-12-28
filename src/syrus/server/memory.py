@@ -62,6 +62,49 @@ class MemoryStore:
                         "basis": "deterministic_acceptance"},
             memory_id="mem_goal_" + sha256_hex(canonical([goal["id"], task_id]))[:20])
 
+    def get(self, memory_id: str) -> dict[str, Any] | None:
+        for row in self.db.list_memories(None, None, False, 5000):
+            if row["id"] == memory_id:
+                return row
+        return None
+
+    def promote(self, memory_id: str, target_kind: str, *,
+                subject: str | None = None,
+                summary: dict[str, Any] | None = None,
+                sensitivity: str | None = None,
+                ttl_s: int | None = None) -> dict[str, Any]:
+        """Explicitly promote a trusted/owner memory into durable semantic or procedural memory.
+
+        Untrusted memories can never be promoted directly. Promoted records preserve full
+        provenance back to the source episode and remain evidence, never authority.
+        """
+        if target_kind not in ("semantic", "procedural"):
+            raise MemoryError("promotion target must be 'semantic' or 'procedural'")
+        source = self.get(memory_id)
+        if source is None:
+            raise LookupError(f"no such memory: {memory_id}")
+        if source.get("trust") not in ("verified", "owner"):
+            raise MemoryError("cannot promote untrusted memory; verify it first")
+        new_subject = subject or source["subject"]
+        new_data = summary if summary is not None else dict(source["data"])
+        new_sens = sensitivity or source.get("sensitivity", "internal")
+        provenance = {
+            "promoted_from": memory_id,
+            "source_kind": source["kind"],
+            "source_trust": source["trust"],
+            "basis": "owner_promotion",
+        }
+        return self.record(
+            target_kind,
+            new_subject,
+            new_data,
+            source="owner",
+            trust="owner",
+            sensitivity=new_sens,
+            provenance=provenance,
+            ttl_s=ttl_s,
+        )
+
     def query(self, *, subject: str | None = None, kind: str | None = None,
               trusted_only: bool = True, limit: int = 100) -> list[dict[str, Any]]:
         if kind is not None and kind not in KINDS:
