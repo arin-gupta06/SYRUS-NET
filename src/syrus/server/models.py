@@ -226,11 +226,12 @@ class ModelBroker:
     async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any],
                    feedback: str | None = None,
                    previous_plan: dict[str, Any] | None = None,
-                   observations: str | None = None) -> dict[str, Any]:
+                   observations: str | None = None,
+                   orientation: str | None = None) -> dict[str, Any]:
         from .planner import build_messages
 
         spec = await self.select("planner", allow_remote=False)
-        messages = build_messages(intent, devices, feedback, previous_plan, observations)
+        messages = build_messages(intent, devices, feedback, previous_plan, observations, orientation)
         self._audit_selection("planner", spec, intent)
         response = await self.client.chat(
             spec.name, messages, json_schema=PLAN_SCHEMA,

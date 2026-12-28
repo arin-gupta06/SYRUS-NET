@@ -23,6 +23,7 @@ from .memory import MemoryError, MemoryStore
 from .models import HttpOllamaClient, ModelBroker, ModelRegistry
 from ..common.wireguard import OverlayError, WireGuardAdapter, validate_public_key
 from .orchestrator import Orchestrator, PlannerLike
+from .orientation import OrientationBuilder, QdrantLocalIndex
 from .overlay import Overlay
 from .planner import Planner
 from .policy import PolicyEngine
@@ -155,11 +156,18 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         else:
             planner = Planner(cfg["ollama_url"], cfg["model"])
     assert planner is not None
+    index = None
+    try:
+        index = QdrantLocalIndex(data_dir / "memory_index")
+    except Exception as exc:
+        db.audit("orientation", "vector_index.unavailable", {"error": type(exc).__name__})
+    embedder = (lambda text: model_broker.embed(text, allow_remote=False)) if model_broker else None
+    orientation = OrientationBuilder(db, embedder=embedder, index=index)
     orch = Orchestrator(db, hub, policy, planner,
                         approval_timeout_s=float(cfg.get("approval_timeout_s", approval_timeout_s)),
                         max_attempts=int(cfg.get("max_attempts", 3)),
                         max_target_concurrency=int(cfg.get("max_target_concurrency", 1)),
-                        world=world)
+                        world=world, orientation=orientation)
     bus = EventBus(world)
     memory = MemoryStore(db)
     goals = GoalEngine(db, orch, world=world, bus=bus, memory=memory)
@@ -191,6 +199,8 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         goals.close()
         bus.close()
         await orch.shutdown()
+        if index is not None:
+            index.client.close()
         db.audit("server", "server.stopped", {})
         db.close()
 
@@ -199,6 +209,7 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     app.state.world, app.state.bus = world, bus
     app.state.goals, app.state.proactive, app.state.voice = goals, proactive, voice
     app.state.memory = memory
+    app.state.orientation = orientation
 
     @app.middleware("http")
     async def standby_is_read_only(request: Request, call_next):

@@ -23,9 +23,11 @@ class FakePlanner:
     async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any],
                    feedback: str | None = None,
                    previous_plan: dict[str, Any] | None = None,
-                   observations: str | None = None) -> dict[str, Any]:
+                   observations: str | None = None,
+                   orientation: str | None = None) -> dict[str, Any]:
         call = {"intent": intent, "devices": devices, "feedback": feedback,
-                "previous_plan": previous_plan, "observations": observations}
+                "previous_plan": previous_plan, "observations": observations,
+                "orientation": orientation}
         self.calls.append(call)
         if not self.responses:
             raise AssertionError("planner called more times than expected")

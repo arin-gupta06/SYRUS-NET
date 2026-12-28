@@ -8,6 +8,7 @@ import uuid
 from typing import Any, Protocol
 
 from ..common.capabilities import CATALOG, INTERNAL_CAPABILITIES, validate_args
+from ..common.redaction import redact_text
 from .consent import select_grant
 from .db import Database
 from .feedback import render_observations
@@ -28,8 +29,8 @@ IDEMPOTENT_CAPABILITIES = {
 }
 TERMINAL_STEP_STATES = {"succeeded", "failed", "denied", "skipped", "interrupted", "unknown", "cancelled"}
 TRANSIENT_ERROR_MARKERS = ("offline", "timed out", "dispatch failed", "disconnected")
-GRANT_BLOCKING_TAINTS = {"untrusted", "external", "tool_output", "model"}
-TAINT_LEVELS = {"owner", "trusted", "model", "untrusted", "external", "tool_output"}
+GRANT_BLOCKING_TAINTS = {"untrusted", "external", "tool_output", "model", "retrieved"}
+TAINT_LEVELS = {"owner", "trusted", "model", "untrusted", "external", "tool_output", "retrieved"}
 DEFAULT_BUDGET = {
     "max_steps": 10,
     "max_dispatch_attempts": 12,
@@ -68,19 +69,22 @@ class PlannerLike(Protocol):
 
     async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any],
                    feedback: str | None = None,
-                   previous_plan: dict[str, Any] | None = None) -> dict[str, Any]: ...
+                   previous_plan: dict[str, Any] | None = None,
+                   observations: str | None = None,
+                   orientation: str | None = None) -> dict[str, Any]: ...
 
 
 class Orchestrator:
     def __init__(self, db: Database, hub: Hub, policy: PolicyEngine, planner: PlannerLike,
                  approval_timeout_s: float = 300.0, max_attempts: int = 3,
                  max_target_concurrency: int = 1, world: Any = None,
-                 reconcile_timeout_s: float = 90.0):
+                 reconcile_timeout_s: float = 90.0, orientation: Any = None):
         self.db = db
         self.hub = hub
         self.policy = policy
         self.planner = planner
         self.world = world
+        self.orientation = orientation
         self.approval_timeout_s = approval_timeout_s
         self.reconcile_timeout_s = reconcile_timeout_s
         self.max_attempts = max(1, max_attempts)
@@ -130,7 +134,7 @@ class Orchestrator:
         if context:
             safe_ctx = [
                 {"role": "assistant" if m.get("role") == "assistant" else "user",
-                 "content": str(m.get("content", ""))[:400]}
+                 "content": redact_text(str(m.get("content", "")))[:400]}
                 for m in context[-6:] if isinstance(m, dict) and m.get("content")
             ]
             if safe_ctx:
@@ -544,6 +548,25 @@ class Orchestrator:
         if timeout <= 0:
             raise PlannerError(f"task exceeded its {task['budget']['max_duration_s']}s time budget")
         kwargs: dict[str, Any] = {"observations": observations} if observations else {}
+        orientation_text = None
+        if self.orientation is not None:
+            try:
+                from .orientation import render_orientation
+                built = await self.orientation.build(task["intent"])
+                if built.get("records"):
+                    orientation_text = render_orientation(built)
+                if self.orientation.db is self.db:
+                    self.db.audit("orientation", "orientation.built", {
+                        "task_id": task["id"], "records": len(built.get("records", [])),
+                        "mode": built.get("mode"), "degradation": built.get("degradation")})
+            except Exception as exc:
+                self.db.audit("orientation", "orientation.degraded", {
+                    "task_id": task["id"], "error": type(exc).__name__})
+        if orientation_text:
+            kwargs["orientation"] = orientation_text
+            task["orientation_used"] = True
+        else:
+            task["orientation_used"] = False
         if not observations and not feedback and previous_plan is None:
             fast = match_fastpath(task["intent"], self.registry_view())
             if fast is not None:
@@ -616,8 +639,10 @@ class Orchestrator:
         for step in steps:
             step["round"] = round_no
             if followup:
-                # Chosen after the model read device output: never trusted enough for grants.
                 step["input_taint"] = "tool_output"
+            elif task.get("orientation_used"):
+                # Retrieved evidence influenced target/arguments; never consume standing grants.
+                step["input_taint"] = "retrieved"
         # New steps and the round counter are saved together, so a restart can never
         # re-plan a round whose steps were already accepted.
         task["steps"].extend(steps)
@@ -1066,8 +1091,8 @@ class Orchestrator:
             target_id = dev["id"]
             host_device_id = dev["id"]
         source_taint = task.get("source_taint", "owner")
-        if step.get("input_taint") == "tool_output":
-            source_taint = "tool_output"   # step was chosen after reading device output
+        if step.get("input_taint") in GRANT_BLOCKING_TAINTS:
+            source_taint = step["input_taint"]
         step["source_taint"] = source_taint
         # A step resumed after a restart already used its grant once; do not spend it again.
         decision, grant_id = self._authorize(

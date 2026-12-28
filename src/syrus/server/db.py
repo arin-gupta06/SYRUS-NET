@@ -397,6 +397,10 @@ class Database:
         row["provenance"] = json.loads(row["provenance"])
         return row
 
+    def get_memory(self, memory_id: str) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM memories WHERE id=?", (memory_id,))
+        return self._memory(row) if row else None
+
     def list_memories(self, subject: str | None = None, kind: str | None = None,
                       trusted_only: bool = False, limit: int = 100) -> list[dict[str, Any]]:
         clauses = ["(expires_at IS NULL OR expires_at>?)"]

@@ -118,7 +118,8 @@ Return only JSON."""
 
 def build_messages(intent: str, devices: list[dict[str, Any]] | dict[str, Any],
                    feedback: str | None = None, previous_plan: dict[str, Any] | None = None,
-                   observations: str | None = None) -> list[dict[str, str]]:
+                   observations: str | None = None,
+                   orientation: str | None = None) -> list[dict[str, str]]:
     """Chat messages for a planning call (shared by the planner and the model broker)."""
     registry = devices if isinstance(devices, dict) else {"devices": devices}
     registry = {**registry, "capabilities": relevant_capabilities(registry)}
@@ -127,6 +128,8 @@ def build_messages(intent: str, devices: list[dict[str, Any]] | dict[str, Any],
             registry, separators=(",", ":"))},
         {"role": "user", "content": intent},
     ]
+    if orientation:
+        msgs.append({"role": "user", "content": orientation})
     if observations:
         msgs.append({"role": "user", "content":
                      observations + "\nReturn the next steps needed to complete the original "
@@ -169,15 +172,17 @@ class Planner:
 
     def _messages(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any], feedback: str | None,
                   previous_plan: dict[str, Any] | None = None,
-                  observations: str | None = None) -> list[dict[str, str]]:
-        return build_messages(intent, devices, feedback, previous_plan, observations)
+                  observations: str | None = None,
+                  orientation: str | None = None) -> list[dict[str, str]]:
+        return build_messages(intent, devices, feedback, previous_plan, observations, orientation)
 
     async def plan(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any], feedback: str | None = None,
                    previous_plan: dict[str, Any] | None = None,
-                   observations: str | None = None, **_: Any) -> dict[str, Any]:
+                   observations: str | None = None, orientation: str | None = None,
+                   **_: Any) -> dict[str, Any]:
         body = {
             "model": self.model,
-            "messages": self._messages(intent, devices, feedback, previous_plan, observations),
+            "messages": self._messages(intent, devices, feedback, previous_plan, observations, orientation),
             "format": PLAN_SCHEMA,
             "stream": False,
             "think": False,
