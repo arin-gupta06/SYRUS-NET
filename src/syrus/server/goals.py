@@ -8,6 +8,7 @@ import uuid
 from typing import Any
 
 from ..common.crypto import canonical, sha256_hex
+from ..common.redaction import redact_value
 from .db import Database
 from .memory import MemoryStore
 from .orchestrator import Orchestrator
@@ -69,10 +70,12 @@ class GoalEngine:
             pass
 
     @staticmethod
-    def _normalize_acceptance(items: list[Any] | None) -> list[dict[str, Any]]:
+    def normalize_acceptance(items: list[Any] | None) -> list[dict[str, Any]]:
         """Small deterministic acceptance language; no model-written code or expressions."""
-        if not items:
+        if items is None or items == []:
             return [{"type": "task_status", "status": "completed", "label": "task completed"}]
+        if not isinstance(items, list):
+            raise GoalError("acceptance must be a list")
         if len(items) > 10:
             raise GoalError("acceptance may contain at most 10 criteria")
         out: list[dict[str, Any]] = []
@@ -190,7 +193,17 @@ class GoalEngine:
         max_steps: int = 15,
         acceptance: list[Any] | None = None,
         auto_start: bool = True,
+        goal_id: str | None = None,
+        provenance: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if goal_id:
+            existing = self.db.get_goal(goal_id)
+            if existing is not None:
+                return existing
+            if not goal_id.startswith("goal_") or len(goal_id) > 64:
+                raise GoalError("goal_id must start with goal_ and be at most 64 characters")
+        if provenance is not None and (not isinstance(provenance, dict) or len(canonical(provenance)) > 8192):
+            raise GoalError("provenance must be an object within the size limit")
         objective = (objective or "").strip()
         if len(objective) < 3 or len(objective) > 1000:
             raise GoalError("objective must be between 3 and 1000 characters")
@@ -205,15 +218,16 @@ class GoalEngine:
 
         now = time.time()
         goal = {
-            "id": "goal_" + uuid.uuid4().hex[:12],
+            "id": goal_id or "goal_" + uuid.uuid4().hex[:12],
             "objective": objective,
+            "provenance": redact_value(provenance or {}),
             "autonomy": autonomy,
             "status": "draft",
             "max_tasks": int(max_tasks),
             "max_steps": int(max_steps),
             "spent_tasks": 0,
             "spent_steps": 0,
-            "acceptance": self._normalize_acceptance(acceptance),
+            "acceptance": self.normalize_acceptance(acceptance),
             "verification": [],
             "processed_task_ids": [],
             "task_ids": [],
@@ -224,7 +238,8 @@ class GoalEngine:
         }
         with self._lock:
             self.db.save_goal(goal)
-            self.db.audit("goal_engine", "goal.created", {"goal_id": goal["id"], "autonomy": autonomy})
+            self.db.audit("goal_engine", "goal.created", {"goal_id": goal["id"], "autonomy": autonomy,
+                                                               "provenance": goal["provenance"]})
             self._emit("goal.created", goal)
         if auto_start and autonomy != "manual":
             return self.advance_goal(goal["id"])
@@ -287,9 +302,10 @@ class GoalEngine:
             if unmet:
                 orientation = "\nAcceptance criteria still unmet:\n" + "\n".join(
                     f"- {v['criterion'].get('label')}: {v['reason']}" for v in unmet[:10])
+            source_taint = str(goal.get("provenance", {}).get("source_taint", "owner"))
             task = self.orch.submit_intent(
                 (intent or goal["objective"]) + orientation,
-                source_taint="owner", task_id=deterministic_id, goal_id=goal_id)
+                source_taint=source_taint, task_id=deterministic_id, goal_id=goal_id)
             if task["id"] not in goal["task_ids"]:
                 goal["task_ids"].append(task["id"])
             goal["status"] = "active"

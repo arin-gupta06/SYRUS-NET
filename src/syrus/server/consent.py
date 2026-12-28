@@ -76,7 +76,7 @@ def constraints_match(constraints: dict[str, Any], args: dict[str, Any]) -> bool
 def select_grant(grants: list[dict[str, Any]], *, subject_type: str, subject_id: str,
                  capability: str, args: dict[str, Any], risk: str) -> dict[str, Any] | None:
     """Pick the narrowest matching grant. High-risk work is never grant-eligible."""
-    if risk == "high":
+    if risk in ("high", "critical"):
         return None
     for grant in grants:
         if grant["subject_type"] != subject_type or grant["subject_id"] != subject_id:

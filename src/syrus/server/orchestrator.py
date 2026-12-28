@@ -14,6 +14,7 @@ from .db import Database
 from .feedback import render_observations
 from .hub import Hub
 from ..common.security import is_sensitive_path
+from .monitor import assess_step
 from .fastpath import match_fastpath
 from .planner import PlanPayload, PlannerError
 from .policy import Decision, PolicyEngine
@@ -728,7 +729,7 @@ class Orchestrator:
 
     def _find_grant(self, target_type: str, target_id: str, capability: str,
                     args: dict[str, Any], risk: str) -> dict[str, Any] | None:
-        if risk == "high":
+        if risk in ("high", "critical"):
             return None
         grants = self.db.list_usable_grants(target_type, target_id, capability)
         return select_grant(grants, subject_type=target_type, subject_id=target_id,
@@ -1238,10 +1239,22 @@ class Orchestrator:
             if existing:
                 aid = existing["id"]
             else:
+                verdict = assess_step(
+                    capability=step["capability"],
+                    args=step["args"],
+                    declared_risk=step["risk"],
+                    target_name=target_name,
+                    target_type=step.get("target_type", "device"),
+                    source_taint=str(task.get("source_taint", "owner")),
+                )
+                display_reason = verdict.format_reason(reason)
                 aid = self.db.add_approval(task["id"], step["id"], target_id, step["capability"],
-                                           step["args"], step["risk"], reason)
+                                           step["args"], verdict.tier, display_reason)
                 self.db.audit("orchestrator", "approval.requested",
-                              {"approval_id": aid, "task_id": task["id"]})
+                              {"approval_id": aid, "task_id": task["id"],
+                               "risk_tier": verdict.tier,
+                               "risk_score": verdict.score,
+                               "principles": list(verdict.principles)})
         step.update(status="awaiting_approval", approval_id=aid)
         assert isinstance(aid, str)
         task["status"] = "awaiting_approval"

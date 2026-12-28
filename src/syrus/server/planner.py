@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..common.capabilities import catalog_for_prompt
 from ..common.crypto import canonical
+from .resilience import CircuitBreaker
 
 MAX_PLAN_BYTES = 64 * 1024
 
@@ -164,11 +165,13 @@ def relevant_capabilities(registry: dict[str, Any]) -> list[dict[str, Any]]:
 
 class Planner:
     def __init__(self, base_url: str = "http://127.0.0.1:11434", model: str = "qwen3:8b",
-                 timeout_s: float = 180.0, options: dict[str, Any] | None = None):
+                 timeout_s: float = 180.0, options: dict[str, Any] | None = None,
+                 breaker: CircuitBreaker | None = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_s = timeout_s
         self.options = {"temperature": 0, "num_ctx": 8192, **(options or {})}
+        self.breaker = breaker or CircuitBreaker("ollama", failure_threshold=3, recovery_timeout_s=30.0)
 
     def _messages(self, intent: str, devices: list[dict[str, Any]] | dict[str, Any], feedback: str | None,
                   previous_plan: dict[str, Any] | None = None,
@@ -180,6 +183,12 @@ class Planner:
                    previous_plan: dict[str, Any] | None = None,
                    observations: str | None = None, orientation: str | None = None,
                    **_: Any) -> dict[str, Any]:
+        if not self.breaker.allow_request():
+            wait_s = int(self.breaker.remaining_cooldown_s() + 0.99)
+            raise PlannerError(
+                f"Ollama ({self.base_url}) is temporarily offline; fast-failing for ~{wait_s}s. "
+                "Start Ollama or retry after cooldown."
+            )
         body = {
             "model": self.model,
             "messages": self._messages(intent, devices, feedback, previous_plan, observations, orientation),
@@ -194,5 +203,10 @@ class Planner:
                 r.raise_for_status()
                 content = r.json()["message"]["content"]
         except httpx.HTTPError as exc:
-            raise PlannerError(f"model server unreachable or failed ({self.base_url}): {exc}") from exc
+            self.breaker.record_failure(exc)
+            raise PlannerError(
+                f"cannot reach Ollama at {self.base_url}: {exc}. "
+                "Verify Ollama is running (`ollama serve`) or use a fast-path command."
+            ) from exc
+        self.breaker.record_success()
         return parse_plan_content(content)

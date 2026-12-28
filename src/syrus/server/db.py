@@ -96,6 +96,21 @@ CREATE TABLE IF NOT EXISTS trigger_firings(
   status TEXT NOT NULL DEFAULT 'reserved', created_at REAL NOT NULL, finished_at REAL,
   PRIMARY KEY(trigger_id,event_id), UNIQUE(task_id));
 CREATE INDEX IF NOT EXISTS idx_trigger_firings_status ON trigger_firings(status,created_at);
+CREATE TABLE IF NOT EXISTS schedules(
+  id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, objective TEXT NOT NULL,
+  kind TEXT NOT NULL, spec TEXT NOT NULL, timezone TEXT,
+  next_run_at REAL, end_at REAL, max_runs INTEGER, runs INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active', catch_up_s INTEGER NOT NULL DEFAULT 3600,
+  breaker_threshold INTEGER NOT NULL DEFAULT 3, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT, goal_options TEXT NOT NULL DEFAULT '{}',
+  created_at REAL NOT NULL, updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(status,next_run_at);
+CREATE TABLE IF NOT EXISTS schedule_firings(
+  schedule_id TEXT NOT NULL, due_at REAL NOT NULL, event_id TEXT UNIQUE NOT NULL,
+  goal_id TEXT UNIQUE NOT NULL, status TEXT NOT NULL DEFAULT 'reserved',
+  error TEXT, created_at REAL NOT NULL, published_at REAL, submitted_at REAL, finished_at REAL,
+  PRIMARY KEY(schedule_id,due_at));
+CREATE INDEX IF NOT EXISTS idx_schedule_firings_status ON schedule_firings(status,created_at);
 CREATE TABLE IF NOT EXISTS control_state(
   id INTEGER PRIMARY KEY CHECK(id=1), dispatch_enabled INTEGER NOT NULL DEFAULT 1,
   stop_generation INTEGER NOT NULL DEFAULT 0, stopped_at REAL, stopped_by TEXT, reason TEXT,
@@ -669,14 +684,17 @@ class Database:
     def append_event(self, event_id: str, ts: float, event_type: str, subject: str,
                      data: dict[str, Any], source: str, sensitivity: str,
                      expires_at: float | None) -> int:
+        """Append an event, or return the existing sequence for a deterministic ID."""
         safe = redact_value(data)
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO events(id,ts,type,subject,data,source,sensitivity,expires_at) "
+            self._conn.execute(
+                "INSERT OR IGNORE INTO events(id,ts,type,subject,data,source,sensitivity,expires_at) "
                 "VALUES(?,?,?,?,?,?,?,?)",
                 (event_id, ts, event_type, subject, json.dumps(safe, sort_keys=True),
                  source, sensitivity, expires_at))
-            return int(cur.lastrowid)
+            row = self._conn.execute("SELECT seq FROM events WHERE id=?", (event_id,)).fetchone()
+            assert row is not None
+            return int(row["seq"])
 
     @staticmethod
     def _event(row: dict[str, Any]) -> dict[str, Any]:
@@ -918,3 +936,187 @@ class Database:
 
     def delete_trigger(self, trigger_id: str) -> bool:
         return self._exec("DELETE FROM proactive_triggers WHERE id=?", (trigger_id,)) > 0
+
+    # ------------------------------------------------------------ schedules
+    @staticmethod
+    def _schedule(row: dict[str, Any] | None) -> dict[str, Any] | None:
+        if row is None:
+            return None
+        row["spec"] = json.loads(row["spec"])
+        row["goal_options"] = json.loads(row["goal_options"])
+        return row
+
+    def save_schedule(self, schedule: dict[str, Any]) -> None:
+        safe = redact_value(schedule)
+        self._exec(
+            "INSERT INTO schedules(id,name,objective,kind,spec,timezone,next_run_at,end_at,max_runs,runs,"
+            "status,catch_up_s,breaker_threshold,consecutive_failures,last_error,goal_options,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+            "name=excluded.name,objective=excluded.objective,kind=excluded.kind,spec=excluded.spec,"
+            "timezone=excluded.timezone,next_run_at=excluded.next_run_at,end_at=excluded.end_at,"
+            "max_runs=excluded.max_runs,status=excluded.status,catch_up_s=excluded.catch_up_s,"
+            "breaker_threshold=excluded.breaker_threshold,goal_options=excluded.goal_options,"
+            "updated_at=excluded.updated_at",
+            (safe["id"], safe["name"], safe["objective"], safe["kind"],
+             json.dumps(safe["spec"], sort_keys=True), safe.get("timezone"), safe.get("next_run_at"),
+             safe.get("end_at"), safe.get("max_runs"), int(safe.get("runs", 0)), safe["status"],
+             int(safe["catch_up_s"]), int(safe["breaker_threshold"]),
+             int(safe.get("consecutive_failures", 0)), safe.get("last_error"),
+             json.dumps(safe.get("goal_options", {}), sort_keys=True), safe["created_at"],
+             safe["updated_at"]))
+
+    def get_schedule(self, schedule_id: str) -> dict[str, Any] | None:
+        return self._schedule(self._one("SELECT * FROM schedules WHERE id=?", (schedule_id,)))
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        return [self._schedule(r) for r in self._all(
+            "SELECT * FROM schedules ORDER BY created_at")]  # type: ignore[misc]
+
+    def list_due_schedules(self, now: float) -> list[dict[str, Any]]:
+        return [self._schedule(r) for r in self._all(
+            "SELECT * FROM schedules WHERE status='active' AND next_run_at IS NOT NULL "
+            "AND next_run_at<=? ORDER BY next_run_at", (now,))]  # type: ignore[misc]
+
+    def set_schedule_status(self, schedule_id: str, status: str) -> bool:
+        return self._exec("UPDATE schedules SET status=?,updated_at=? WHERE id=?",
+                          (status, time.time(), schedule_id)) == 1
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = self._conn.execute("DELETE FROM schedules WHERE id=?", (schedule_id,)).rowcount
+                if changed:
+                    self._conn.execute("UPDATE schedule_firings SET status='deleted',finished_at=? "
+                                       "WHERE schedule_id=? AND status IN ('reserved','published')",
+                                       (time.time(), schedule_id))
+                self._conn.execute("COMMIT")
+                return changed == 1
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def reserve_schedule_firing(self, schedule_id: str, due_at: float, next_run_at: float | None,
+                                event_id: str, goal_id: str, now: float) -> tuple[bool, str]:
+        """Atomically claim one due occurrence and advance its schedule."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                control = self._conn.execute(
+                    "SELECT dispatch_enabled FROM control_state WHERE id=1").fetchone()
+                row = self._conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
+                active = self._conn.execute(
+                    "SELECT 1 FROM schedule_firings WHERE schedule_id=? "
+                    "AND status IN ('reserved','published','submitted') LIMIT 1", (schedule_id,)).fetchone()
+                if control is not None and not bool(control["dispatch_enabled"]):
+                    reason = "dispatch disabled"
+                elif row is None:
+                    reason = "schedule missing"
+                elif row["status"] != "active":
+                    reason = "schedule not active"
+                elif row["next_run_at"] is None or float(row["next_run_at"]) > now or due_at < float(row["next_run_at"]):
+                    reason = "occurrence is no longer due"
+                elif due_at > now:
+                    reason = "occurrence is not due"
+                elif active is not None:
+                    reason = "an occurrence is already active"
+                elif row["max_runs"] is not None and int(row["runs"]) >= int(row["max_runs"]):
+                    reason = "max_runs reached"
+                elif row["end_at"] is not None and due_at > float(row["end_at"]):
+                    reason = "end bound reached"
+                else:
+                    self._conn.execute(
+                        "INSERT INTO schedule_firings(schedule_id,due_at,event_id,goal_id,status,created_at) "
+                        "VALUES(?,?,?,?, 'reserved',?)", (schedule_id, due_at, event_id, goal_id, now))
+                    new_runs = int(row["runs"]) + 1
+                    terminal = (next_run_at is None or
+                                (row["max_runs"] is not None and new_runs >= int(row["max_runs"])) or
+                                (row["end_at"] is not None and next_run_at > float(row["end_at"])))
+                    self._conn.execute(
+                        "UPDATE schedules SET runs=?,next_run_at=?,status=?,updated_at=? WHERE id=?",
+                        (new_runs, None if terminal else next_run_at,
+                         "completed" if terminal else row["status"],
+                         now, schedule_id))
+                    self._conn.execute("COMMIT")
+                    return True, "reserved"
+                self._conn.execute("COMMIT")
+                return False, reason
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def expire_schedule(self, schedule_id: str, reason: str, now: float) -> bool:
+        return self._exec(
+            "UPDATE schedules SET status='expired',next_run_at=NULL,last_error=?,updated_at=? "
+            "WHERE id=? AND status='active'", (reason[:500], now, schedule_id)) == 1
+
+    def update_schedule_firing(self, schedule_id: str, due_at: float, status: str,
+                               error: str | None = None) -> None:
+        if status == "reserved":
+            self._exec("UPDATE schedule_firings SET status='reserved',error=?,finished_at=NULL "
+                       "WHERE schedule_id=? AND due_at=?",
+                       (error[:500] if error else None, schedule_id, due_at))
+            return
+        stamp = {"published": "published_at", "submitted": "submitted_at"}.get(status, "finished_at")
+        self._exec(f"UPDATE schedule_firings SET status=?,error=?,{stamp}=? "
+                   "WHERE schedule_id=? AND due_at=?",
+                   (status, error[:500] if error else None, time.time(), schedule_id, due_at))
+
+    def get_schedule_firing(self, schedule_id: str, due_at: float) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM schedule_firings WHERE schedule_id=? AND due_at=?",
+                         (schedule_id, due_at))
+
+    def list_schedule_firings(self, schedule_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM schedule_firings WHERE schedule_id=? "
+                         "ORDER BY due_at DESC LIMIT ?", (schedule_id, limit))
+
+    def list_active_schedule_firings(self) -> list[dict[str, Any]]:
+        return self._all("SELECT * FROM schedule_firings WHERE status IN "
+                         "('reserved','published','submitted') ORDER BY created_at")
+
+    def record_schedule_result(self, schedule_id: str, success: bool,
+                               error: str | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM schedules WHERE id=?", (schedule_id,)).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                failures = 0 if success else int(row["consecutive_failures"]) + 1
+                status = row["status"]
+                if not success and failures >= int(row["breaker_threshold"]):
+                    status = "broken"
+                self._conn.execute(
+                    "UPDATE schedules SET consecutive_failures=?,last_error=?,status=?,updated_at=? WHERE id=?",
+                    (failures, None if success else (error or "failure")[:500], status,
+                     time.time(), schedule_id))
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+        return self.get_schedule(schedule_id)
+
+    def reset_schedule_breaker(self, schedule_id: str) -> bool:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT status,next_run_at FROM schedules WHERE id=?",
+                                         (schedule_id,)).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return False
+                active = self._conn.execute(
+                    "SELECT 1 FROM schedule_firings WHERE schedule_id=? "
+                    "AND status IN ('reserved','published') LIMIT 1", (schedule_id,)).fetchone()
+                status = row["status"]
+                if status == "broken":
+                    status = "active" if row["next_run_at"] is not None or active is not None else "completed"
+                self._conn.execute(
+                    "UPDATE schedules SET consecutive_failures=0,last_error=NULL,status=?,updated_at=? WHERE id=?",
+                    (status, time.time(), schedule_id))
+                self._conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise

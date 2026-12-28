@@ -102,7 +102,7 @@ class WorldModel:
 
     def record_event(self, event_type: str, subject: str, data: dict[str, Any],
                      *, source: str = "system", sensitivity: str = "internal",
-                     ttl_s: int | None = None) -> dict[str, Any]:
+                     ttl_s: int | None = None, event_id: str | None = None) -> dict[str, Any]:
         _validate_token(event_type, "event_type")
         _validate_token(subject, "subject")
         if source not in SOURCES:
@@ -111,9 +111,14 @@ class WorldModel:
             raise WorldError(f"sensitivity must be one of {sorted(SENSITIVITIES)}")
         if not isinstance(data, dict) or _json_size(data) > MAX_VALUE_BYTES:
             raise WorldError("event data must be an object within the size limit")
+        if event_id is not None:
+            _validate_token(event_id, "event_id")
+            existing = self.db.get_event(event_id)
+            if existing is not None:
+                return existing
         now = time.time()
         event = {
-            "id": "evt_" + uuid.uuid4().hex[:16], "ts": now, "type": event_type,
+            "id": event_id or "evt_" + uuid.uuid4().hex[:16], "ts": now, "type": event_type,
             "subject": subject, "data": redact_value(data), "source": source,
             "sensitivity": sensitivity, "expires_at": now + ttl_s if ttl_s else None,
         }
@@ -224,9 +229,13 @@ class EventBus:
 
     def publish(self, event_type: str, subject: str, data: dict[str, Any],
                 *, source: str = "system", sensitivity: str = "internal",
-                ttl_s: int | None = None) -> dict[str, Any]:
+                ttl_s: int | None = None, event_id: str | None = None) -> dict[str, Any]:
+        if event_id is not None:
+            existing = self.world.db.get_event(event_id)
+            if existing is not None:
+                return existing
         event = self.world.record_event(event_type, subject, data, source=source,
-                                        sensitivity=sensitivity, ttl_s=ttl_s)
+                                        sensitivity=sensitivity, ttl_s=ttl_s, event_id=event_id)
         for callback in self._anonymous_callbacks(event):
             try:
                 callback(event)

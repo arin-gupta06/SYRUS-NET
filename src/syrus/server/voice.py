@@ -198,7 +198,7 @@ class VoicePermitService:
                     "explanation": format_approval_prompt(approval),
                 }
 
-            if action.startswith("allow") and require_biometric_for_high_risk and approval["risk"] == "high":
+            if action.startswith("allow") and require_biometric_for_high_risk and approval["risk"] in ("high", "critical"):
                 raise VoicePermitError("high-risk approval requires a signed biometric permit from a trusted device")
 
             ch["used"] = True

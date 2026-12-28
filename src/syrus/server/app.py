@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, WebSocket
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import crypto
@@ -28,6 +28,8 @@ from .overlay import Overlay
 from .planner import Planner
 from .policy import PolicyEngine
 from .proactive import ProactiveEngine, ProactiveError
+from .resilience import MetricsRegistry
+from .scheduler import Scheduler, SchedulerError
 from .ui import SESSION_COOKIE, add_ui, lookup_session
 from .voice import VoicePermitError, VoicePermitService, format_approval_prompt
 from .world import EventBus, WorldError, WorldModel
@@ -172,6 +174,10 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     memory = MemoryStore(db)
     goals = GoalEngine(db, orch, world=world, bus=bus, memory=memory)
     proactive = ProactiveEngine(db, orch, bus, goals=goals)
+    scheduler = Scheduler(
+        db, bus, goals,
+        poll_interval_s=float(cfg.get("scheduler_poll_interval_s", 1.0)),
+        breaker_threshold=int(cfg.get("scheduler_breaker_threshold", 3)))
     voice = VoicePermitService(db, orch)
 
     @asynccontextmanager
@@ -185,9 +191,11 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         recovered = await orch.recover() if hub.active else []
         replayed_goals = goals.start() if hub.active else 0
         replayed_events = proactive.start() if hub.active else 0
+        scheduler_result = scheduler.start() if hub.active else {}
         db.audit("server", "server.started", {"recovered_tasks": recovered,
                                                "replayed_goals": replayed_goals,
                                                "replayed_events": replayed_events,
+                                               "scheduler": scheduler_result,
                                                "data_protected": data_protected,
                                                "role": role, "epoch": epoch})
         bus.publish("server.started", "system:control", {"recovered_tasks": recovered,
@@ -195,6 +203,7 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
                                                            "replayed_events": replayed_events},
                     source="system", sensitivity="internal")
         yield
+        await scheduler.close()
         proactive.close()
         goals.close()
         bus.close()
@@ -207,9 +216,12 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     app = FastAPI(title="SYRUS-NET control plane", version="0.1.0", lifespan=lifespan)
     app.state.db, app.state.hub, app.state.orch = db, hub, orch
     app.state.world, app.state.bus = world, bus
-    app.state.goals, app.state.proactive, app.state.voice = goals, proactive, voice
+    app.state.goals, app.state.proactive, app.state.scheduler, app.state.voice = (
+        goals, proactive, scheduler, voice)
     app.state.memory = memory
     app.state.orientation = orientation
+    metrics = MetricsRegistry()
+    app.state.metrics = metrics
 
     @app.middleware("http")
     async def standby_is_read_only(request: Request, call_next):
@@ -226,6 +238,31 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     async def control_status():
         return {"role": role, "epoch": epoch, "control_public_key": control_pub}
 
+    @app.get("/healthz")
+    async def healthz():
+        return {"status": "ok", "role": role, "epoch": epoch}
+
+    @app.get("/readyz")
+    async def readyz():
+        db_ok = True
+        try:
+            db.list_devices()
+        except Exception:
+            db_ok = False
+        breaker = getattr(planner, "breaker", None)
+        planner_state = breaker.snapshot() if breaker is not None else {"name": "planner", "state": "unknown"}
+        online_devices = len([d for d in db.list_devices() if hub.is_online(d["id"])]) if db_ok else 0
+        ready = db_ok and hub.active
+        body = {
+            "ready": ready,
+            "role": role,
+            "epoch": epoch,
+            "database": "ok" if db_ok else "error",
+            "planner": planner_state,
+            "online_devices": online_devices,
+        }
+        return JSONResponse(body, status_code=200 if ready else 503)
+
     def admin(request: Request, authorization: str | None = Header(default=None)) -> None:
         supplied = (authorization or "").removeprefix("Bearer ").strip()
         if supplied and secrets.compare_digest(supplied.encode(), admin_token.encode()):
@@ -240,6 +277,32 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
             csrf = request.headers.get("X-CSRF-Token", "")
             if not csrf or not secrets.compare_digest(csrf.encode(), session["csrf"].encode()):
                 raise HTTPException(403, "invalid CSRF token")
+
+    @app.get("/metrics", dependencies=[Depends(admin)])
+    async def prometheus_metrics():
+        devices = db.list_devices()
+        online = sum(1 for d in devices if hub.is_online(d["id"]))
+        pending_approvals = len(db.list_approvals(status="pending"))
+        metrics.set_gauge("syrus_devices_total", float(len(devices)),
+                          help_text="Total enrolled devices")
+        metrics.set_gauge("syrus_devices_online", float(online),
+                          help_text="Currently connected devices")
+        metrics.set_gauge("syrus_approvals_pending", float(pending_approvals),
+                          help_text="Pending human approvals")
+        metrics.set_gauge("syrus_control_active", 1.0 if hub.active else 0.0,
+                          help_text="1 if this control plane is primary, 0 if standby")
+        breaker = getattr(planner, "breaker", None)
+        if breaker is not None:
+            snap = breaker.snapshot()
+            state_val = {"closed": 0.0, "half_open": 1.0, "open": 2.0}.get(snap["state"], -1.0)
+            metrics.set_gauge("syrus_planner_breaker_state", state_val,
+                              help_text="0=closed, 1=half_open, 2=open")
+            metrics.set_gauge("syrus_planner_breaker_failures_total", float(snap["total_failures"]),
+                              help_text="Total planner failures observed by circuit breaker")
+            metrics.set_gauge("syrus_planner_breaker_trips_total", float(snap["total_trips"]),
+                              help_text="Total times planner circuit breaker tripped open")
+        return PlainTextResponse(metrics.render_prometheus(),
+                                 media_type="text/plain; version=0.0.4; charset=utf-8")
 
     # ------------------------------------------------------------ device-facing
     @app.post("/v1/enroll")
@@ -513,7 +576,7 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         cap = CATALOG.get(req.capability)
         if cap is None:
             raise HTTPException(400, f"unknown capability '{req.capability}'")
-        if cap.risk == "high":
+        if cap.risk in ("high", "critical"):
             raise HTTPException(400, "high-risk capabilities always require fresh approval")
         try:
             constraints = validate_constraints(req.constraints)
@@ -678,7 +741,78 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     async def clear_emergency_stop():
         result = goals.clear_emergency_stop()
         result["resumed_proactive"] = proactive.resume_pending()
+        scheduler.wake()
+        result["scheduler_woken"] = True
         return result
+
+    # ------------------------------------------------------------ schedules
+    @app.post("/v1/schedules", dependencies=[Depends(admin)], status_code=201)
+    async def create_schedule(body: dict[str, Any]):
+        try:
+            return scheduler.create_schedule(
+                name=str(body.get("name", "")), objective=str(body.get("objective", "")),
+                run_at=body.get("run_at"), interval_s=body.get("interval_s"),
+                daily_at=body.get("daily_at"),
+                timezone_name=body.get("timezone") or body.get("timezone_name"),
+                start_at=body.get("start_at"), end_at=body.get("end_at"),
+                max_runs=body.get("max_runs"), catch_up_s=body.get("catch_up_s", 3600),
+                breaker_threshold=body.get("breaker_threshold"),
+                goal_options=body.get("goal_options"), enabled=body.get("enabled", True))
+        except (SchedulerError, TypeError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/v1/schedules", dependencies=[Depends(admin)])
+    async def list_schedules():
+        return db.list_schedules()
+
+    @app.get("/v1/schedules/{schedule_id}", dependencies=[Depends(admin)])
+    async def get_schedule(schedule_id: str):
+        schedule = db.get_schedule(schedule_id)
+        if schedule is None:
+            raise HTTPException(404, "unknown schedule")
+        return schedule
+
+    @app.patch("/v1/schedules/{schedule_id}", dependencies=[Depends(admin)])
+    async def update_schedule(schedule_id: str, body: dict[str, Any]):
+        try:
+            return scheduler.update(schedule_id, body)
+        except SchedulerError as exc:
+            if db.get_schedule(schedule_id) is None:
+                raise HTTPException(404, str(exc)) from exc
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/v1/schedules/{schedule_id}/pause", dependencies=[Depends(admin)])
+    async def pause_schedule(schedule_id: str):
+        try:
+            return scheduler.pause(schedule_id)
+        except SchedulerError as exc:
+            raise HTTPException(404 if db.get_schedule(schedule_id) is None else 400, str(exc)) from exc
+
+    @app.post("/v1/schedules/{schedule_id}/resume", dependencies=[Depends(admin)])
+    async def resume_schedule(schedule_id: str):
+        try:
+            return scheduler.resume(schedule_id)
+        except SchedulerError as exc:
+            raise HTTPException(404 if db.get_schedule(schedule_id) is None else 400, str(exc)) from exc
+
+    @app.delete("/v1/schedules/{schedule_id}", dependencies=[Depends(admin)])
+    async def delete_schedule(schedule_id: str):
+        if not db.delete_schedule(schedule_id):
+            raise HTTPException(404, "unknown schedule")
+        return {"deleted": True}
+
+    @app.get("/v1/schedules/{schedule_id}/firings", dependencies=[Depends(admin)])
+    async def schedule_firings(schedule_id: str, limit: int = 100):
+        if db.get_schedule(schedule_id) is None:
+            raise HTTPException(404, "unknown schedule")
+        return db.list_schedule_firings(schedule_id, min(max(limit, 1), 500))
+
+    @app.post("/v1/schedules/{schedule_id}/breaker-reset", dependencies=[Depends(admin)])
+    async def reset_schedule_breaker(schedule_id: str):
+        try:
+            return scheduler.reset_breaker(schedule_id)
+        except SchedulerError as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     # ------------------------------------------------------ proactive triggers
     @app.post("/v1/proactive/triggers", dependencies=[Depends(admin)])

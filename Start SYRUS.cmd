@@ -5,3 +5,4 @@ if exist ".venv\Scripts\syrus.exe" (
 ) else (
     syrus desktop
 )
+

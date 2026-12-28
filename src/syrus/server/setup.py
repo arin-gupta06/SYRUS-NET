@@ -41,7 +41,8 @@ def init_data_dir(data_dir: Path, extra_hosts: list[str] | None = None, port: in
 
     cfg = {"port": port, "hosts": hosts, "ollama_url": "http://127.0.0.1:11434", "model": "qwen3:8b",
            "allow_remote_models": False, "model_registry": "models.json",
-           "approval_timeout_s": 900, "max_attempts": 3, "max_target_concurrency": 1}
+           "approval_timeout_s": 900, "max_attempts": 3, "max_target_concurrency": 1,
+           "scheduler_poll_interval_s": 1.0, "scheduler_breaker_threshold": 3}
     (data_dir / "config.json").write_text(json.dumps(cfg, indent=2))
     protected = secure_path(data_dir) and protected
     return {"data_dir": str(data_dir), "hosts": hosts,

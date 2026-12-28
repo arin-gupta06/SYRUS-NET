@@ -94,3 +94,4 @@ def _run_overlay() -> None:
                 time.sleep(0.1)
     except Exception:
         return
+
