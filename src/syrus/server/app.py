@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..common import crypto
+from ..common.bluetooth import PresenceMonitor, discover_bluetooth
 from ..common.capabilities import CATALOG, catalog_for_prompt
 from ..common.discovery import discover_lan
 from ..common.security import secure_path
@@ -223,6 +224,8 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
     app.state.orientation = orientation
     metrics = MetricsRegistry()
     app.state.metrics = metrics
+    presence = PresenceMonitor()
+    app.state.presence = presence
 
     @app.middleware("http")
     async def standby_is_read_only(request: Request, call_next):
@@ -984,6 +987,38 @@ def create_app(data_dir: Path, planner: PlannerLike | None = None, approval_time
         result = discover_lan(include_mdns=mdns)
         db.audit("user", "network.discovered", {"count": result["count"], "mdns": mdns})
         return result
+
+    @app.get("/v1/bluetooth/discover", dependencies=[Depends(admin)])
+    async def bluetooth_discover(ble: bool = False):
+        """Read-only Bluetooth/BLE discovery. Entries are always untrusted observations."""
+        result = await discover_bluetooth(include_ble=ble)
+        presence.ingest(result["paired"] + result["ble"])
+        db.audit("user", "bluetooth.discovered", {
+            "count": result["count"],
+            "ble": ble,
+            "ble_available": result["ble_available"],
+        })
+        return result
+
+    @app.get("/v1/bluetooth/presence", dependencies=[Depends(admin)])
+    async def bluetooth_presence():
+        """Soft proximity state for watched Bluetooth beacons (never grants authority)."""
+        return presence.status()
+
+    @app.post("/v1/bluetooth/presence/watch", dependencies=[Depends(admin)])
+    async def bluetooth_presence_watch(req: dict[str, Any]):
+        """Add or remove a watched Bluetooth MAC address for soft proximity awareness."""
+        address = str(req.get("address", ""))
+        action = str(req.get("action", "watch")).strip().lower()
+        if action == "unwatch":
+            removed = presence.unwatch(address)
+            return {"removed": removed, "status": presence.status()}
+        try:
+            norm = presence.watch(address, label=str(req.get("label", "owner-device")))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        db.audit("user", "bluetooth.watch_added", {"address": norm})
+        return {"watching": norm, "status": presence.status()}
 
     add_ui(app, admin, local_signin_enabled=bool(cfg.get("local_signin", True)), audit=db.audit)
     return app
